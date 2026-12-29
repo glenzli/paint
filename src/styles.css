@@ -389,6 +389,12 @@ svg { flex: none; }
   padding: 2px 8px; border-top: 1px solid var(--line); background: var(--panel);
 }
 .layer-actions-spacer { flex: 1; }
+.layer-blend { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12px; color: var(--secondary); }
+.layer-blend .button { min-height: 27px; height: 27px; padding-inline: 8px; }
+.blend-options { display: grid; gap: 2px; }
+.blend-options button { min-height: 30px; padding: 4px 8px; text-align: left; border-radius: 5px; }
+.blend-options button:hover { background: var(--quiet); }
+.blend-options button[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
 
 .statusbar {
   z-index: 3; display: flex; justify-content: space-between; align-items: center; gap: 12px; min-width: 0;
@@ -397,6 +403,7 @@ svg { flex: none; }
 }
 .image-size { flex: none; }
 .status-message { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recovery-status { flex-shrink: 0; padding-inline-start: 8px; border-inline-start: 1px solid var(--line); white-space: nowrap; }
 .statusbar .divider { height: 14px; }
 .zoom-actions { gap: 2px; flex: none; }
 .zoom-actions .icon-button { width: 26px; height: 25px; }

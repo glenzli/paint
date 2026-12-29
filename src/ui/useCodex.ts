@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { type Brush } from '../editor/brush';
-import { askCodex, codexModels, codexProgress, codexSnapshot, desktopCodex, forgetCodex, stopCodex, type CodexModel, type CodexTurn } from '../editor/codex';
+import { askCodex, codexModels, codexProgress, codexSnapshot, desktopCodex, forgetCodex, generateSketch, stopCodex,
+  type CodexMode, type CodexModel, type CodexTurn } from '../editor/codex';
 import { newId, type PaintDocument } from '../editor/document';
 import { clipMask, type Mask } from '../editor/mask';
-import { appliesTo, buildProposal, type Proposal } from '../editor/proposal';
+import { appliesTo, buildProposal, buildSketchProposal, type Proposal } from '../editor/proposal';
 import { type EditorSnapshot } from '../editor/store';
 
 type Connection = 'idle' | 'checking' | 'ready' | 'unavailable';
@@ -77,7 +78,8 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
     if (!desktopCodex) return;
     const unsubscribe = codexProgress(progress => {
       if (active.current?.id !== progress.requestId || active.current.stopped) return;
-      setPhase(progress.phase === 'connecting' ? '正在连接本机 Codex…' : 'Codex 正在查看画布…');
+      setPhase(progress.phase === 'connecting' ? '正在连接本机 Codex…'
+        : progress.phase === 'generating' ? 'Codex 正在参照草图生成…' : 'Codex 正在查看画布…');
     });
     return () => { void unsubscribe.then(remove => remove()).catch(() => undefined); };
   }, []);
@@ -109,7 +111,7 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
     if (desktopCodex) void forgetCodex(conversation.current).catch(() => undefined);
   }, []);
 
-  async function send(text: string, snapshot: EditorSnapshot, selection: Mask | null, brush: Brush) {
+  async function send(text: string, snapshot: EditorSnapshot, selection: Mask | null, brush: Brush, mode: CodexMode) {
     const message = text.trim();
     if (!desktopCodex || connection !== 'ready' || !message || !model || active.current ||
         snapshot.doc.id !== documentId.current) return;
@@ -120,9 +122,8 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
       user: turn.user.slice(0, 900), reply: turn.reply?.slice(0, 900), scope: turn.scope, review: turn.review,
     }));
     active.current = current;
-    setTurns(previous => [...previous.slice(-79), {
-      id: current.id, user: message, scope: scope ? '选区 · ' + scope.width + ' × ' + scope.height + ' px' : '整个画布',
-    }]);
+    const area = scope ? '选区 · ' + scope.width + ' × ' + scope.height + ' px' : '整个画布';
+    setTurns(previous => [...previous.slice(-79), { id: current.id, user: message, scope: mode === 'sketch' ? '草图生成 · ' + area : area }]);
     setPhase('正在准备画布快照…');
     const update = (patch: Partial<CodexTurn>) => setTurns(previous => previous.map(turn => turn.id === current.id ? { ...turn, ...patch } : turn));
 
@@ -133,6 +134,21 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
       if (current.stopped) { update({ error: '已停止。' }); return; }
       current.sent = true;
       setPhase('正在发送给 Codex…');
+      if (mode === 'sketch') {
+        const generated = await generateSketch({ requestId: current.id, model, message, sketch: captured.selection ?? captured.canvas });
+        if (active.current !== current) return;
+        if (current.stopped) { update({ error: '已停止。' }); return; }
+        const proposal = await buildSketchProposal(generated, snapshot.doc, scope);
+        if (active.current !== current) return;
+        if (current.stopped) { update({ error: '已停止。' }); return; }
+        if (!appliesTo(proposal, latest.current.doc)) {
+          update({ error: '画布范围已经更新，请基于当前草图重新生成。' });
+          return;
+        }
+        latest.current.receive(proposal, snapshot.version, current.id);
+        update({ reply: '已生成一张草图候选。', review: '提案待选' });
+        return;
+      }
       const response = await askCodex({
         ...captured, requestId: current.id, conversationId: current.conversation, model, effort, message, history,
       });

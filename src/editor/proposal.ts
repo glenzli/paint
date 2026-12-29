@@ -1,8 +1,9 @@
 import { BrushStroke, defaultBrush } from './brush';
 import { numericEffect, parseAdjustment } from './adjustments';
-import { adjustment, pixels, type Layer, type PaintDocument } from './document';
+import { adjustment, pixels, setLayerMask, type Layer, type PaintDocument } from './document';
 import { pixelRect, type Rect } from './geometry';
 import { clipMask, type Mask } from './mask';
+import { context2D, encodeCanvas, loadSource, makeCanvas } from './raster';
 import { dictionary, numberIn } from './validation';
 
 interface ProposalBinding {
@@ -13,11 +14,32 @@ interface ProposalBinding {
 export interface Proposal extends ProposalBinding {
   name: string;
   layers: Layer[];
+  activeLayerId?: string;
 }
 
 export async function readProposal(file: File, doc: PaintDocument, selection: Mask | null): Promise<Proposal> {
   if (file.size > 128 * 1024) throw new Error('提案文件超过 128 KB。');
   return buildProposal(JSON.parse(await file.text()), doc, selection);
+}
+
+export async function buildSketchProposal(bytes: ArrayBuffer, doc: PaintDocument, selection: Mask | null): Promise<Proposal> {
+  const region = selection ? clipMask(selection, doc.frame) : doc.frame;
+  if (!region) throw new Error('草图选区与画布不相交。');
+  let source = await loadSource(new Blob([bytes], { type: 'image/png' }));
+  const input = source.image;
+  const scale = Math.min(region.width / input.naturalWidth, region.height / input.naturalHeight);
+  const width = Math.max(1, Math.round(input.naturalWidth * scale));
+  const height = Math.max(1, Math.round(input.naturalHeight * scale));
+  if (width !== input.naturalWidth || height !== input.naturalHeight) {
+    const fitted = makeCanvas(width, height);
+    context2D(fitted).drawImage(input, 0, 0, width, height);
+    const resized = await encodeCanvas(fitted);
+    fitted.width = 1;
+    source = await loadSource(resized);
+  }
+  const layer = pixels('草图生成', region, source);
+  return { name: '草图生成', documentId: doc.id, frame: doc.frame, activeLayerId: layer.id,
+    layers: [selection ? setLayerMask(layer, region) : layer] };
 }
 
 function actionName(value: unknown, fallback: string) {

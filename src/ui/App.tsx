@@ -7,6 +7,7 @@ import {
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { newAdjustmentEffect, numericEffect, type AdjustmentType } from '../editor/adjustments';
 import { defaultBrush } from '../editor/brush';
+import { type CodexMode } from '../editor/codex';
 import { readCube } from '../editor/cube';
 import { adjustment, blankDocument, imageDocument, layerMask, newId, pixels, rotateDocument, setLayerMask } from '../editor/document';
 import { chooseFile, confirmDiscard, fileType, saveFile } from '../editor/files';
@@ -14,8 +15,9 @@ import { intersection, type Point } from '../editor/geometry';
 import { clipMask, invertMask, type Mask, type MaskMode } from '../editor/mask';
 import { decodeProject, encodeProject, isProject, MAX_FILE_BYTES } from '../editor/project';
 import { appliesTo, readProposal, type Proposal } from '../editor/proposal';
+import { ProjectRecovery, readRecovery } from '../editor/recovery';
 import { loadSource } from '../editor/raster';
-import { analyzeLevels, exportImage } from '../editor/renderer';
+import { analyzeLevels, exportImage, exportSelection } from '../editor/renderer';
 import { retouchLayer, type RetouchMode } from '../editor/retouch';
 import { EditorStore } from '../editor/store';
 import { CanvasStage, type ZoomRequest } from './CanvasStage';
@@ -32,6 +34,7 @@ import { useSubjectSelection } from './useSubjectSelection';
 
 const native = isTauri();
 const demoURL = import.meta.env.BASE_URL + 'kingfisher.png';
+const brushPreference = 'paint-brush';
 
 interface MaskEditing {
   layerId: string;
@@ -39,6 +42,19 @@ interface MaskEditing {
   returnTool: Tool;
   mode: 'add' | 'subtract';
   overlay: boolean;
+}
+
+function storedBrush(): { brush: typeof defaultBrush; preset: Preset } {
+  try {
+    const saved = JSON.parse(localStorage.getItem(brushPreference) ?? 'null');
+    const brush = saved?.brush;
+    if (/^#[0-9a-f]{6}$/i.test(brush?.color) && Number.isFinite(brush.size) && brush.size >= 1 && brush.size <= 256
+      && Number.isFinite(brush.hardness) && brush.hardness >= 0 && brush.hardness <= 1
+      && Number.isFinite(brush.opacity) && brush.opacity >= .01 && brush.opacity <= 1 && typeof brush.pressure === 'boolean') {
+      return { brush, preset: saved.preset === 'soft' || saved.preset === 'pencil' ? saved.preset : 'round' };
+    }
+  } catch { /* Use the default preset when browser storage is unavailable. */ }
+  return { brush: defaultBrush, preset: 'round' };
 }
 
 function displayName(file: File) {
@@ -79,12 +95,15 @@ function NewDocument({ close, create }: { close: () => void; create: (name: stri
 
 export function App() {
   const [editor] = useState(() => new EditorStore());
+  const [recovery] = useState(() => new ProjectRecovery(editor));
+  const recoveryStatus = useSyncExternalStore(recovery.subscribe, recovery.getStatus);
   const snapshot = useSyncExternalStore(editor.subscribe, editor.getSnapshot);
   const { doc } = snapshot;
   const layer = doc.layers.find(item => item.id === snapshot.selectedId);
+  const [initialBrush] = useState(storedBrush);
   const [tool, setTool] = useState<Tool>('brush');
-  const [brush, setBrush] = useState(defaultBrush);
-  const [preset, setPreset] = useState<Preset>('round');
+  const [brush, setBrush] = useState(initialBrush.brush);
+  const [preset, setPreset] = useState<Preset>(initialBrush.preset);
   const [selection, setSelection] = useState<Mask | null>(null);
   const [selectionMode, setSelectionMode] = useState<MaskMode>('replace');
   const [maskEditing, setMaskEditing] = useState<MaskEditing | null>(null);
@@ -92,6 +111,7 @@ export function App() {
   const [zoom, setZoom] = useState(100);
   const [zoomRequest, setZoomRequest] = useState<ZoomRequest>({ id: 0, kind: 'fit' });
   const [message, setMessage] = useState('');
+  const [starting, setStarting] = useState(native);
   const [busy, setBusy] = useState(false);
   const [gesture, setGesture] = useState(false);
   const [newDialog, setNewDialog] = useState(false);
@@ -126,7 +146,25 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
-    void (async () => {
+    let recoveryReadable = true;
+    let restored = false;
+    async function openInitialDocument() {
+      if (native) {
+        let draft: Awaited<ReturnType<typeof readRecovery>> = null;
+        try { draft = await readRecovery(); }
+        catch (error) {
+          recoveryReadable = false;
+          if (!cancelled) recovery.failed(error);
+        }
+        if (cancelled) return;
+        if (draft) {
+          restored = true;
+          editor.replace(draft.doc, false, draft.selectedId);
+          setTab('edit');
+          setMessage('已恢复自动保存的画布');
+          return;
+        }
+      }
       const response = await fetch(demoURL);
       if (!response.ok) throw new Error('无法读取示例扫描稿。');
       const image = await loadSource(await response.blob());
@@ -135,9 +173,15 @@ export function App() {
       sample.layers[0].name = '原始扫描';
       sample.layers.push(adjustment(numericEffect('light', { exposure: .05 }), null, '纸面色调'), pixels('补笔', sample.frame));
       editor.replace(sample);
-    })().catch(error => { if (!cancelled) setMessage(error instanceof Error ? error.message : String(error)); });
-    return () => { cancelled = true; };
-  }, [editor]);
+    }
+    void openInitialDocument().catch(error => { if (!cancelled) setMessage(error instanceof Error ? error.message : String(error)); })
+      .finally(() => {
+        if (cancelled) return;
+        if (native && recoveryReadable) recovery.start(restored);
+        setStarting(false);
+      });
+    return () => { cancelled = true; recovery.stop(); };
+  }, [editor, recovery]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -145,15 +189,30 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
+    try { localStorage.setItem(brushPreference, JSON.stringify({ brush, preset })); }
+    catch { /* The current brush remains available even without storage. */ }
+  }, [brush, preset]);
+
+  useEffect(() => {
     if (native) {
       const unsubscribe = getCurrentWindow().onCloseRequested(async event => {
-        if (task.current) { event.preventDefault(); return; }
-        if (!editor.getSnapshot().dirty) return;
+        if (starting || task.current || gestureRef.current) { event.preventDefault(); return; }
+        task.current = true;
+        setBusy(true);
         try {
-          if (!await confirmDiscard(true)) event.preventDefault();
+          editor.commitPreview();
+          if (recovery.available) {
+            if (!await recovery.flush()) {
+              event.preventDefault();
+              setMessage('自动保存未完成，请先手动保存项目。');
+            }
+          } else if (editor.getSnapshot().dirty && !await confirmDiscard(true)) event.preventDefault();
         } catch (error) {
           event.preventDefault();
           setMessage(String(error));
+        } finally {
+          task.current = false;
+          setBusy(false);
         }
       });
       return () => { void unsubscribe.then(stop => stop()).catch(() => undefined); };
@@ -163,7 +222,7 @@ export function App() {
     }
     window.addEventListener('beforeunload', beforeUnload);
     return () => window.removeEventListener('beforeunload', beforeUnload);
-  }, [editor]);
+  }, [editor, recovery, starting]);
 
   useEffect(() => {
     function outside(event: globalThis.PointerEvent) {
@@ -179,7 +238,7 @@ export function App() {
   }
 
   function run(command: () => Promise<void>) {
-    if (task.current || gestureRef.current) return;
+    if (starting || task.current || gestureRef.current) return;
     task.current = true;
     setBusy(true);
     setMessage('');
@@ -212,14 +271,9 @@ export function App() {
   async function openDocument(file: File) {
     if (file.size > MAX_FILE_BYTES) throw new Error('文件超过 512 MB。');
     const project = file.name.toLowerCase().endsWith('.paintdoc') || await isProject(file);
-    if (project) {
-      replace(await decodeProject(file), true);
-    } else {
-      const image = await loadSource(imageFile(file));
-      const imported = imageDocument(displayName(file), image);
-      imported.layers.push(pixels('补笔', imported.frame));
-      replace(imported, false);
-    }
+    const next = project ? await decodeProject(file) : imageDocument(displayName(file), await loadSource(imageFile(file)));
+    if (!project) next.layers.push(pixels('补笔', next.frame));
+    await recovery.replaceDocument(() => replace(next, project));
     setMessage('已打开 ' + file.name);
   }
 
@@ -249,6 +303,7 @@ export function App() {
       const saved = await saveFile(await encodeProject(current.doc), name);
       if (saved) {
         editor.markSaved(current.doc.id, current.version);
+        if (recovery.available) await recovery.flush();
         setMessage('已保存 ' + saved);
       }
     });
@@ -262,6 +317,30 @@ export function App() {
       const name = current.name + (type === 'image/png' ? '.png' : '.jpg');
       const saved = await saveFile(await exportImage(current, type), name);
       if (saved) setMessage('已导出 ' + saved);
+    });
+  }
+
+  function exportSelectedArea() {
+    if (!selection) return;
+    if (exportMenu.current) exportMenu.current.open = false;
+    run(async () => {
+      editor.commitPreview();
+      const current = editor.getSnapshot().doc;
+      const result = await exportSelection(current, selection);
+      const saved = await saveFile(result.blob, current.name + ' - 选区.png');
+      if (saved) setMessage('已导出 ' + saved);
+    });
+  }
+
+  function copySelectionToLayer() {
+    if (!selection) return;
+    run(async () => {
+      editor.commitPreview();
+      const result = await exportSelection(editor.getSnapshot().doc, selection);
+      const layer = pixels('选区副本', result.frame, await loadSource(result.blob));
+      editor.edit('复制选区到新层', current => ({ ...current, layers: [...current.layers, layer] }), layer.id);
+      setSelection(null);
+      chooseTool('move');
     });
   }
 
@@ -376,7 +455,9 @@ export function App() {
     if (!layers.length) return;
     const editable = layer?.kind === 'raster' && layer.visible && !layer.locked ? layer
       : [...doc.layers, ...layers].reverse().find(item => item.kind === 'raster' && item.visible && !item.locked);
-    editor.edit(pending.matchesSource ? '采用本地修复' : '采用协作提案', current => ({ ...current, layers: [...current.layers, ...layers] }), editable?.id ?? layers.at(-1)?.id);
+    const preferred = layers.find(item => item.id === pending.proposal.activeLayerId);
+    editor.edit(pending.matchesSource ? '采用本地修复' : '采用协作提案', current => ({ ...current, layers: [...current.layers, ...layers] }),
+      preferred?.id ?? editable?.id ?? layers.at(-1)?.id);
     const receipt = '已保留 ' + layers.map(item => item.name).join('、');
     codex.markReview(pending.turnId, receipt);
     setReviews(items => items.filter(item => item.id !== pending.id));
@@ -449,10 +530,10 @@ export function App() {
     });
   }
 
-  function submitMessage(message: string) {
+  function submitMessage(message: string, mode: CodexMode) {
     if (task.current || gesture) return;
     editor.commitPreview();
-    void codex.send(message, editor.getSnapshot(), selection, brush);
+    void codex.send(message, editor.getSnapshot(), selection, brush, mode);
   }
 
   useEffect(() => {
@@ -476,7 +557,7 @@ export function App() {
 
   useEffect(() => {
     function keydown(event: KeyboardEvent) {
-      if (textInput(event.target) || newDialog || busy || gesture) return;
+      if (textInput(event.target) || starting || newDialog || busy || gesture) return;
       const key = event.key.toLowerCase();
       const command = event.metaKey || event.ctrlKey;
       if (command) {
@@ -526,7 +607,7 @@ export function App() {
     return () => window.removeEventListener('keydown', keydown);
   });
 
-  const disabled = busy || gesture;
+  const disabled = starting || busy || gesture;
   const activeTool = tools.find(item => item.id === tool)!;
   const selectOptions = !activeMaskEdit && (isSelectionTool(tool) || tool === 'repair');
   const proposalPanel = pending && <ProposalPanel active={pending} reviews={applicable} version={snapshot.version} busy={disabled}
@@ -557,6 +638,7 @@ export function App() {
           <div className="popup-menu">
             <button disabled={disabled} onClick={() => exportFile('image/png')}>PNG 图片</button>
             <button disabled={disabled} onClick={() => exportFile('image/jpeg')}>JPEG 图片</button>
+            {selection && <button disabled={disabled} onClick={exportSelectedArea}>选区 PNG</button>}
           </div>
         </details>
       </div>
@@ -603,6 +685,7 @@ export function App() {
                 }} />px</label>
               <button className="text-button" disabled={disabled} onClick={toggleInverse}>反选</button>
               <button className="text-button" disabled={!selection || disabled} onClick={() => setSelection(null)}>取消选区</button>
+              {selection && <button className="text-button" disabled={disabled} onClick={copySelectionToLayer}>选区复制到新层</button>}
             </>}
             {isRetouch(tool) && (donor ? <button className="text-button" disabled={disabled} onClick={() => setDonor(null)}>重新取样</button>
               : <span className="secondary">单击设取样点</span>)}
@@ -612,8 +695,8 @@ export function App() {
         <CanvasStage doc={display} revision={snapshot.version} selected={layer?.kind === 'raster' ? layer : undefined} editor={editor} tool={tool} brush={brush}
           selection={paintedMask ?? selection} setSelection={setCanvasSelection} selectionMode={activeMaskEdit?.mode ?? selectionMode}
           fillSelection={Boolean(activeMaskEdit)} hideSelection={activeMaskEdit ? !activeMaskEdit.overlay : Boolean(pending?.matchesSource) && tool !== 'mask' && tool !== 'subject'}
-          donor={donor} setDonor={setDonor} onRetouch={performRetouch} onSubject={point => void subject.choose(point)} onZoom={setZoom} zoomRequest={zoomRequest} busy={busy}
-          onGesture={value => { gestureRef.current = value; setGesture(value); }} onMessage={setMessage} onColor={color => { setBrush(previous => ({ ...previous, color })); setTool('brush'); }}
+          donor={donor} setDonor={setDonor} onRetouch={performRetouch} onSubject={point => void subject.choose(point)} onZoom={setZoom} zoomRequest={zoomRequest} busy={starting || busy}
+          onGesture={value => { gestureRef.current = value; recovery.gesture(value); setGesture(value); }} onMessage={setMessage} onColor={color => { setBrush(previous => ({ ...previous, color })); setTool('brush'); }}
           onDrop={file => run(async () => { if (await permitReplacement()) await openDocument(file); })} />
       </div>
       <Inspector snapshot={snapshot} editor={editor} layer={layer} selection={selection}
@@ -631,8 +714,12 @@ export function App() {
     <footer className="statusbar">
       <div className="status-left">
         <span className="image-size">{doc.frame.width} × {doc.frame.height} px</span><span className="divider" />
-        <span role="status" className="status-message">{busy ? '正在处理…' : subject.working ? 'SAM 主体选择中…'
+        <span role="status" className="status-message">{starting ? '正在打开画布…' : busy ? '正在处理…' : subject.working ? 'SAM 主体选择中…'
           : repair.working ? '本地 AI 修复中…' : pending ? '提案预览 · ' + pending.kept.length + ' 层' : message || (snapshot.dirty ? '有未保存的更改' : '就绪')}</span>
+        {recoveryStatus.state !== 'idle' && <span className={'recovery-status' + (recoveryStatus.state === 'error' ? ' error-text' : '')}
+          title={recoveryStatus.state === 'error' ? recoveryStatus.message : undefined} role="status">
+          {recoveryStatus.state === 'saved' ? '已自动保存' : recoveryStatus.state === 'error' ? '自动保存不可用' : '正在自动保存…'}
+        </span>}
       </div>
       <div className="zoom-actions">
         <IconButton icon={Minus} label="缩小" onClick={() => requestZoom('out')} />
@@ -642,6 +729,9 @@ export function App() {
         <button className="text-button fit-button" onClick={() => requestZoom('fit')}><Maximize size={13} />适应</button>
       </div>
     </footer>
-    {newDialog && <NewDocument close={() => setNewDialog(false)} create={(name, width, height) => replace(blankDocument(name, width, height), false)} />}
+    {newDialog && <NewDocument close={() => setNewDialog(false)} create={(name, width, height) => {
+      const next = blankDocument(name, width, height);
+      run(() => recovery.replaceDocument(() => replace(next, false)));
+    }} />}
   </div>;
 }

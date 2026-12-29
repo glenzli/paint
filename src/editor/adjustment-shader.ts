@@ -1,3 +1,4 @@
+import { blendColorGlsl } from './blend';
 import { curveResolution } from './curves';
 import { effectCodes } from './effect-uniforms';
 import { maskSampling } from './shaders';
@@ -21,6 +22,7 @@ uniform bool masked;
 uniform int effect;
 
 ${maskSampling}
+${blendColorGlsl}
 
 float luma(vec3 c) { return dot(c, vec3(.2126, .7152, .0722)); }
 
@@ -227,7 +229,7 @@ void main() {
   }
   if (inputColor.a == 0.0 || amount == 0.0) { pixel = inputColor; return; }
   vec3 original = clamp(inputColor.rgb / inputColor.a, 0.0, 1.0);
-  vec3 color = clamp(grade(original), 0.0, 1.0);
+  vec3 color = blendColor(original, clamp(grade(original), 0.0, 1.0));
   pixel = vec4(mix(inputColor.rgb, color * inputColor.a, amount), inputColor.a);
 }
 `,

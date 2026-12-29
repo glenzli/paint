@@ -1,9 +1,10 @@
 import { numericEffect, parseAdjustment, type AdjustmentEffect } from './adjustments';
+import { parseBlendMode } from './blend';
 import { cubeAssetType, unpackCube, type Cube } from './cube';
 import { type AdjustmentLayer, type Layer, type PaintDocument, type RasterLayer, newId } from './document';
 import { type Placement, type Rect } from './geometry';
 import { parseMask, type Mask, type MaskEdit, type MaskRaster, type MaskShape } from './mask';
-import { checkImageSize, decodeImage, encodeCanvas, loadSource, RasterSurface, TILE_SIZE } from './raster';
+import { checkImageSize, decodeImage, encodeCanvas, loadSource, RasterSurface, TILE_SIZE, type RasterTile } from './raster';
 import { dictionary, numberIn } from './validation';
 
 const FILE_MAGIC = 0x504e5431;
@@ -29,6 +30,20 @@ type DiskEffect = Exclude<AdjustmentEffect, { type: 'colorLookup' }> | {
   type: 'colorLookup'; strength: number; cube: (Omit<Cube, 'entries'> & { data: Asset }) | null;
 };
 type DiskLayer = DiskRaster | (Omit<AdjustmentLayer, 'effect' | 'mask'> & { effect: DiskEffect; mask: DiskMask | null });
+
+const encodedTiles = new WeakMap<RasterTile, { revision: number; png: Promise<Blob> }>();
+
+function encodeTile(tile: RasterTile) {
+  const cached = encodedTiles.get(tile);
+  if (cached?.revision === tile.revision) return cached.png;
+  const revision = tile.revision;
+  const png = encodeCanvas(tile.canvas).catch(error => {
+    if (encodedTiles.get(tile)?.png === png) encodedTiles.delete(tile);
+    throw error;
+  });
+  encodedTiles.set(tile, { revision, png });
+  return png;
+}
 
 export async function encodeProject(doc: PaintDocument) {
   const assets: Blob[] = [];
@@ -82,12 +97,13 @@ export async function encodeProject(doc: PaintDocument) {
     }
     const tiles: DiskRaster['tiles'] = [];
     for (const [key, tile] of surface.edits) {
-      tiles.push({ key, image: add(await encodeCanvas(tile.canvas)) });
+      tiles.push({ key, image: add(await encodeTile(tile)) });
     }
     layers.push({ ...metadata, mask, width: surface.width, height: surface.height, source, tiles });
   }
 
-  const manifest = new TextEncoder().encode(JSON.stringify({ version: maskAssets.size ? 4 : 3, name: doc.name, frame: doc.frame, layers }));
+  const version = layers.some(layer => layer.blendMode && layer.blendMode !== 'normal') ? 5 : maskAssets.size ? 4 : 3;
+  const manifest = new TextEncoder().encode(JSON.stringify({ version, name: doc.name, frame: doc.frame, layers }));
   if (manifest.length > MAX_MANIFEST || size + manifest.length + 8 > MAX_FILE_BYTES) {
     throw new Error('项目超过可保存的大小。');
   }
@@ -136,7 +152,7 @@ export async function decodeProject(blob: Blob): Promise<PaintDocument> {
   if (manifestSize > MAX_MANIFEST || assetsStart > blob.size) throw new Error('项目清单大小无效。');
   const manifest = dictionary(JSON.parse(await blob.slice(8, assetsStart).text()));
   const version = manifest.version;
-  if (version !== 1 && version !== 2 && version !== 3 && version !== 4) throw new Error('此项目版本暂不支持。');
+  if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5) throw new Error('此项目版本暂不支持。');
   const frame = rectFrom(manifest.frame);
   if (!Array.isArray(manifest.layers) || manifest.layers.length > 256) throw new Error('项目中的图层清单无效。');
 
@@ -166,14 +182,15 @@ export async function decodeProject(blob: Blob): Promise<PaintDocument> {
     maskCache.set(cacheKey, raster);
     return raster;
   }
-  const readMask = (value: unknown) => parseMask(value, rectFrom, version === 4 ? readMaskRaster : undefined);
+  const readMask = (value: unknown) => parseMask(value, rectFrom, version >= 4 ? readMaskRaster : undefined);
   const layers: Layer[] = [];
   for (const value of manifest.layers) {
     const data = dictionary(value);
     const id = fileText(data.id);
     if (ids.has(id)) throw new Error('图层标识重复。');
     ids.add(id);
-    const base = { id, name: fileText(data.name), visible: fileFlag(data.visible), locked: fileFlag(data.locked), opacity: numberIn(data.opacity, 0, 1) };
+    const base = { id, name: fileText(data.name), visible: fileFlag(data.visible), locked: fileFlag(data.locked),
+      opacity: numberIn(data.opacity, 0, 1), blendMode: version >= 5 ? parseBlendMode(data.blendMode) : undefined };
     if (data.kind === 'adjustment') {
       let effect: AdjustmentEffect;
       if (version === 1) {

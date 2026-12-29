@@ -1,13 +1,15 @@
 import { useState, type ReactNode } from 'react';
-import { ArrowDown, ArrowUp, Brush, Copy, Eye, EyeOff, FlipHorizontal2, FlipVertical2, ImagePlus, Layers3,
+import { ArrowDown, ArrowUp, Brush, ChevronDown, Copy, Eye, EyeOff, FlipHorizontal2, FlipVertical2, ImagePlus, Layers3,
   Lock, LockOpen, Paintbrush, Plus, SlidersHorizontal, Sparkles, SquareDashed, Trash2 } from 'lucide-react';
 import { type Brush as BrushSettings } from '../editor/brush';
 import { adjustmentLabel, type AdjustmentType } from '../editor/adjustments';
+import { blendModes } from '../editor/blend';
 import { layerMask, setLayerMask, type Layer } from '../editor/document';
 import { type Mask } from '../editor/mask';
 import { type EditorSnapshot, type EditorStore } from '../editor/store';
 import { AdjustmentInspector, AdjustmentPicker } from './AdjustmentInspector';
 import { Action, IconButton, Range } from './Controls';
+import { PanelPopover } from './PanelPopover';
 import { isRetouch, type Tool } from './tools';
 
 const presets = {
@@ -127,6 +129,18 @@ export function Inspector(props: Props) {
           </div>
         </div>
         {layer && <div className="layer-opacity">
+          <div className="layer-blend">
+            <span>混合模式</span>
+            <PanelPopover label="图层混合模式" className="button" width={148} disabled={busy || layer.locked}
+              trigger={<>{blendModes.find(mode => mode.id === (layer.blendMode ?? 'normal'))?.label}<ChevronDown size={12} /></>}>
+              {close => <div className="blend-options">{blendModes.map(mode => <button type="button" key={mode.id}
+                aria-pressed={(layer.blendMode ?? 'normal') === mode.id} onClick={() => {
+                  editor.editLayer(layer.id, '图层混合模式', current => (current.blendMode ?? 'normal') === mode.id
+                    ? current : { ...current, blendMode: mode.id === 'normal' ? undefined : mode.id });
+                  close();
+                }}>{mode.label}</button>)}</div>}
+            </PanelPopover>
+          </div>
           <Range label="图层不透明度" value={Math.round(100 * layer.opacity)} min={0} max={100} display={Math.round(100 * layer.opacity) + '%'} disabled={layer.locked}
             change={value => editor.previewLayer(layer.id, '图层不透明度', current => current.opacity === value / 100 ? current : { ...current, opacity: value / 100 })}
             commit={() => editor.commitPreview()} />

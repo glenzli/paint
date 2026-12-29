@@ -1,4 +1,5 @@
 mod contract;
+pub mod sketch;
 mod transport;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -31,6 +32,21 @@ impl Drop for TurnPermit<'_> {
         if let Ok(mut active) = self.0.lock() {
             *active = None;
         }
+    }
+}
+
+impl CodexSessions {
+    fn begin_turn(&self, id: String) -> Result<(TurnPermit<'_>, oneshot::Receiver<()>), String> {
+        let mut active = self.active.lock().map_err(|_| "Codex 会话状态无效。")?;
+        if active.is_some() {
+            return Err("上一条 Codex 请求还在处理中。".into());
+        }
+        let (stop, stopped) = oneshot::channel();
+        *active = Some(ActiveTurn {
+            id,
+            stop: Some(stop),
+        });
+        Ok((TurnPermit(&self.active), stopped))
     }
 }
 
@@ -294,18 +310,7 @@ pub async fn codex_chat(
     {
         return Err("画布会话请求无效。".into());
     }
-    let (stop, stopped) = oneshot::channel();
-    {
-        let mut active = jobs.active.lock().map_err(|_| "Codex 会话状态无效。")?;
-        if active.is_some() {
-            return Err("上一条 Codex 消息还在处理中。".into());
-        }
-        *active = Some(ActiveTurn {
-            id: request.request_id.clone(),
-            stop: Some(stop),
-        });
-    }
-    let _permit = TurnPermit(&jobs.active);
+    let (_permit, stopped) = jobs.begin_turn(request.request_id.clone())?;
     let mut live = jobs.conversation.lock().await;
     let mut previous = live.take();
     let progress = |phase: &str| {

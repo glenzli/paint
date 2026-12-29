@@ -9,6 +9,7 @@ use tokio::{
 };
 
 const MAX_MESSAGE: u64 = 8 * 1024 * 1024;
+const MAX_IMAGE_MESSAGE: u64 = 24 * 1024 * 1024;
 const CONFIG: &[&str] = &[
     "model_provider=\"openai\"",
     "approval_policy=\"never\"",
@@ -26,7 +27,6 @@ const CONFIG: &[&str] = &[
     "features.hooks=false",
     "features.memories=false",
     "features.computer_use=false",
-    "features.image_generation=false",
     "features.skip_host_skill_discovery=true",
 ];
 
@@ -61,11 +61,20 @@ pub struct Session {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     next_id: u32,
+    message_limit: u64,
 }
 
 impl Session {
     pub async fn connect(directory: &Path) -> Result<Self, String> {
-        let mut session = Self::spawn(directory)?;
+        Self::connect_mode(directory, false).await
+    }
+
+    pub async fn connect_for_image(directory: &Path) -> Result<Self, String> {
+        Self::connect_mode(directory, true).await
+    }
+
+    async fn connect_mode(directory: &Path, image_generation: bool) -> Result<Self, String> {
+        let mut session = Self::spawn(directory, image_generation)?;
         session.call("initialize", json!({
             "clientInfo": {"name":"paint","title":"Paint","version":env!("CARGO_PKG_VERSION")},
             "capabilities": {"experimentalApi":true,"requestAttestation":false}
@@ -82,7 +91,7 @@ impl Session {
         Ok(session)
     }
 
-    fn spawn(directory: &Path) -> Result<Self, String> {
+    fn spawn(directory: &Path, image_generation: bool) -> Result<Self, String> {
         for binary in executable_candidates()
             .into_iter()
             .filter(|path| path.is_file())
@@ -99,6 +108,16 @@ impl Session {
             for setting in CONFIG {
                 command.arg("-c").arg(setting);
             }
+            if image_generation {
+                command.args([
+                    "-c",
+                    "features.image_generation=true",
+                    "-c",
+                    "features.request_permissions_tool=false",
+                ]);
+            } else {
+                command.args(["-c", "features.image_generation=false"]);
+            }
             if let Ok(mut child) = command.spawn() {
                 let input = child.stdin.take().ok_or("无法连接本机 Codex 输入。")?;
                 let output =
@@ -108,6 +127,11 @@ impl Session {
                     input,
                     output,
                     next_id: 0,
+                    message_limit: if image_generation {
+                        MAX_IMAGE_MESSAGE
+                    } else {
+                        MAX_MESSAGE
+                    },
                 });
             }
         }
@@ -135,14 +159,14 @@ impl Session {
         loop {
             let mut line = Vec::new();
             let count = (&mut self.output)
-                .take(MAX_MESSAGE + 1)
+                .take(self.message_limit + 1)
                 .read_until(b'\n', &mut line)
                 .await
                 .map_err(|_| "无法读取 Codex 消息。")?;
             if count == 0 {
                 return Err("本机 Codex 连接已关闭。请重试。".into());
             }
-            if count as u64 > MAX_MESSAGE {
+            if count as u64 > self.message_limit {
                 return Err("Codex 响应过大。".into());
             }
             if line.iter().any(|byte| !byte.is_ascii_whitespace()) {

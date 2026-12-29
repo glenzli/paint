@@ -1,9 +1,10 @@
 import { toLocal, toWorld, turnPoint, type Placement, type Rect } from './geometry';
 import { transformMask, type Mask } from './mask';
 import { adjustmentLabel, type AdjustmentEffect } from './adjustments';
+import { type BlendMode } from './blend';
 import { checkImageSize, RasterSurface, type ImageSource } from './raster';
 
-interface LayerBase { id: string; name: string; visible: boolean; locked: boolean; opacity: number }
+interface LayerBase { id: string; name: string; visible: boolean; locked: boolean; opacity: number; blendMode?: BlendMode }
 export interface RasterLayer extends LayerBase {
   kind: 'raster';
   surface: RasterSurface;

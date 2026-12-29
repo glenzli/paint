@@ -11,6 +11,7 @@ interface Entry { before: Version; after: Version; change?: PixelChange; label: 
 
 export interface EditorSnapshot extends Version {
   dirty: boolean;
+  previewing: boolean;
   undoLabel?: string;
   redoLabel?: string;
 }
@@ -44,14 +45,16 @@ export class EditorStore {
     this.snapshot = {
       ...this.state, doc: this.preview?.doc ?? this.state.doc,
       dirty: this.state.version !== this.savedVersion || this.preview !== null,
+      previewing: this.preview !== null,
       undoLabel: this.preview?.label ?? this.past.at(-1)?.label,
       redoLabel: this.preview ? undefined : this.future.at(-1)?.label,
     };
     this.listeners.forEach(listener => listener());
   }
 
-  replace(doc: PaintDocument, saved = true) {
-    this.state = { doc, selectedId: doc.layers.at(-1)?.id ?? null, version: ++this.clock };
+  replace(doc: PaintDocument, saved = true, layerId?: string | null) {
+    const selectedId = doc.layers.find(layer => layer.id === layerId)?.id ?? doc.layers.at(-1)?.id ?? null;
+    this.state = { doc, selectedId, version: ++this.clock };
     this.preview = null;
     this.past = [];
     this.future = [];

@@ -1,11 +1,12 @@
 import { adjustmentFragment } from './adjustment-shader';
 import { detailRadius } from './adjustments';
+import { blendCode } from './blend';
 import { type Cube } from './cube';
 import { curveResolution, curveTable, type Curves } from './curves';
 import { layerMask, type AdjustmentLayer, type PaintDocument, type RasterLayer } from './document';
 import { effectCodes, loadEffectUniforms } from './effect-uniforms';
-import { bounds, corners, intersection, toLocal, toWorld, type Rect } from './geometry';
-import { rasterMask, type Mask } from './mask';
+import { bounds, corners, intersection, pixelRect, toLocal, toWorld, type Rect } from './geometry';
+import { clipMask, rasterMask, type Mask } from './mask';
 import { context2D, encodeCanvas, makeCanvas, type RasterTile } from './raster';
 import { rasterFragment, rasterVertex, screenFragment, screenVertex } from './shaders';
 
@@ -36,8 +37,9 @@ function program(gl: WebGL2RenderingContext, vertex: string, fragment: string) {
 export class CanvasRenderer {
   private gl: WebGL2RenderingContext;
   private rasterProgram: WebGLProgram;
+  private rasterBlend: WebGLUniformLocation | null;
   private adjustmentProgram: WebGLProgram;
-  private adjustmentLocations: Record<'view' | 'region' | 'p' | 'opacity' | 'feather' | 'masked' | 'effect', WebGLUniformLocation | null>;
+  private adjustmentLocations: Record<'view' | 'region' | 'p' | 'opacity' | 'feather' | 'masked' | 'effect' | 'blend', WebGLUniformLocation | null>;
   private effectParameters = new Float32Array(40);
   private outputProgram: WebGLProgram;
   private outputRegion: WebGLUniformLocation | null;
@@ -64,13 +66,14 @@ export class CanvasRenderer {
     this.gl = gl;
     this.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
     this.rasterProgram = program(gl, rasterVertex, rasterFragment);
+    this.rasterBlend = gl.getUniformLocation(this.rasterProgram, 'layerBlend');
     this.adjustmentProgram = program(gl, screenVertex, adjustmentFragment);
     this.outputProgram = program(gl, screenVertex, screenFragment);
     this.outputRegion = gl.getUniformLocation(this.outputProgram, 'outputRegion');
     const location = (name: string) => gl.getUniformLocation(this.adjustmentProgram, name);
     this.adjustmentLocations = {
       view: location('view'), region: location('region'), p: location('p[0]'), opacity: location('opacity'),
-      feather: location('feather'), masked: location('masked'), effect: location('effect'),
+      feather: location('feather'), masked: location('masked'), effect: location('effect'), blend: location('layerBlend'),
     };
     gl.useProgram(this.adjustmentProgram);
     gl.uniform1i(location('curves'), 1);
@@ -78,6 +81,7 @@ export class CanvasRenderer {
     gl.uniform1i(location('coverage'), 3);
     gl.useProgram(this.rasterProgram);
     gl.uniform1i(gl.getUniformLocation(this.rasterProgram, 'coverage'), 3);
+    gl.uniform1i(gl.getUniformLocation(this.rasterProgram, 'backdrop'), 4);
     gl.activeTexture(gl.TEXTURE1);
     this.curveTexture = this.texture();
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -187,7 +191,7 @@ export class CanvasRenderer {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  private drawRaster(layer: RasterLayer, view: Rect, clipped: Rect) {
+  private drawRaster(layer: RasterLayer, view: Rect, clipped: Rect, backdrop: WebGLTexture | null) {
     const gl = this.gl;
     const { surface, placement } = layer;
     const local = bounds(corners(clipped).map(point => toLocal(point, placement, surface)));
@@ -209,7 +213,11 @@ export class CanvasRenderer {
     const mask = layerMask(layer);
     if (mask && !intersection(mask, clipped)) return;
     this.bindMask(this.rasterProgram, mask, view, mask?.feather ?? 0);
-    gl.enable(gl.BLEND);
+    gl.uniform1i(this.rasterBlend, backdrop ? blendCode(layer.blendMode) : 0);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, backdrop ?? this.curveTexture);
+    if (backdrop) gl.disable(gl.BLEND);
+    else gl.enable(gl.BLEND);
     gl.activeTexture(gl.TEXTURE0);
     if (source) this.drawUnedited(layer, source, edited, local);
     for (const tile of edited) {
@@ -341,6 +349,7 @@ export class CanvasRenderer {
     gl.uniform4f(location.view, view.x, view.y, view.width, view.height);
     gl.uniform4fv(location.p, this.effectParameters);
     gl.uniform1i(location.effect, effectCodes[layer.effect.type]);
+    gl.uniform1i(location.blend, blendCode(layer.blendMode));
     gl.uniform1f(location.opacity, layer.opacity);
     gl.uniform1f(location.feather, layer.feather);
     gl.uniform1i(location.masked, layer.mask ? 1 : 0);
@@ -384,10 +393,19 @@ export class CanvasRenderer {
         if (!layer.visible || layer.opacity === 0) continue;
         if (layer.kind === 'adjustment' && layer.mask && !intersection(layer.mask, paddedView)) continue;
         if (layer.kind === 'raster') {
-          gl.bindFramebuffer(gl.FRAMEBUFFER, active.framebuffer);
+          if (!layer.surface.source && !layer.surface.edits.size) continue;
+          const blend = blendCode(layer.blendMode) > 0;
+          if (blend) {
+            gl.disable(gl.SCISSOR_TEST);
+            gl.bindFramebuffer(gl.READ_FRAMEBUFFER, active.framebuffer);
+            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, spare.framebuffer);
+            gl.blitFramebuffer(0, 0, targetWidth, targetHeight, 0, 0, targetWidth, targetHeight, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+          }
+          gl.bindFramebuffer(gl.FRAMEBUFFER, blend ? spare.framebuffer : active.framebuffer);
           gl.enable(gl.SCISSOR_TEST);
           gl.scissor(left, targetHeight - bottom, right - left, bottom - top);
-          this.drawRaster(layer, paddedView, clipped);
+          this.drawRaster(layer, paddedView, clipped, blend ? active.texture : null);
+          if (blend) [active, spare] = [spare, active];
         } else {
           this.adjust(layer, paddedView, active, spare);
           [active, spare] = [spare, active];
@@ -445,11 +463,27 @@ export class CanvasRenderer {
   }
 }
 
-export async function exportImage(doc: PaintDocument, type: 'image/png' | 'image/jpeg') {
-  const { x, y, width, height } = doc.frame;
+export function exportImage(doc: PaintDocument, type: 'image/png' | 'image/jpeg') {
+  return renderFile(doc, doc.frame, type, null);
+}
+
+export async function exportSelection(doc: PaintDocument, selection: Mask) {
+  const mask = clipMask(selection, doc.frame);
+  if (!mask) throw new Error('选区与画布不相交。');
+  const local = { x: mask.x - doc.frame.x, y: mask.y - doc.frame.y };
+  const area = intersection({ x: 0, y: 0, width: doc.frame.width, height: doc.frame.height },
+    pixelRect(local, { x: local.x + mask.width, y: local.y + mask.height }));
+  if (!area) throw new Error('选区没有可导出的像素。');
+  const frame = { ...area, x: doc.frame.x + area.x, y: doc.frame.y + area.y };
+  return { frame, blob: await renderFile(doc, frame, 'image/png', mask) };
+}
+
+async function renderFile(doc: PaintDocument, frame: Rect, type: 'image/png' | 'image/jpeg', mask: Mask | null) {
+  const { x, y, width, height } = frame;
   const output = makeCanvas(width, height);
   const ctx = context2D(output);
   const renderer = new CanvasRenderer(makeCanvas(1, 1));
+  const maskedTile = mask ? makeCanvas(1, 1) : null;
   const chunk = Math.min(2048, renderer.maxTextureSize);
   try {
     if (type === 'image/jpeg') {
@@ -460,8 +494,20 @@ export async function exportImage(doc: PaintDocument, type: 'image/png' | 'image
       for (let column = 0; column < width; column += chunk) {
         const w = Math.min(width - column, chunk);
         const h = Math.min(height - row, chunk);
-        renderer.render(doc, { x: x + column, y: y + row, width: w, height: h }, w, h);
-        ctx.drawImage(renderer.canvas, column, row);
+        const region = { x: x + column, y: y + row, width: w, height: h };
+        renderer.render(doc, region, w, h);
+        if (mask && maskedTile) {
+          if (maskedTile.width !== w) maskedTile.width = w;
+          if (maskedTile.height !== h) maskedTile.height = h;
+          const target = context2D(maskedTile);
+          target.globalCompositeOperation = 'copy';
+          target.drawImage(renderer.canvas, 0, 0);
+          const coverage = rasterMask(mask, region, w, h);
+          target.globalCompositeOperation = 'destination-in';
+          target.drawImage(coverage, 0, 0);
+          ctx.drawImage(maskedTile, column, row);
+          coverage.width = 1;
+        } else ctx.drawImage(renderer.canvas, column, row);
         await new Promise(resolve => setTimeout(resolve, 0));
       }
     }
@@ -469,6 +515,7 @@ export async function exportImage(doc: PaintDocument, type: 'image/png' | 'image
   } finally {
     renderer.dispose();
     output.width = 1;
+    if (maskedTile) maskedTile.width = 1;
     output.height = 1;
   }
 }

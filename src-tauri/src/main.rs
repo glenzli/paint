@@ -2,11 +2,13 @@
 
 mod codex;
 mod local_repair;
+mod recovery;
 mod subject_selection;
 
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{self, Read, Write},
+    path::Path,
 };
 use tauri::{
     ipc::{InvokeBody, Request, Response},
@@ -18,6 +20,17 @@ const MAX_FILE_BYTES: usize = 512 * 1024 * 1024;
 const IMAGES: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "avif", "bmp", "gif", "tif", "tiff",
 ];
+
+fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "保存位置无效"))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
 
 #[tauri::command]
 async fn open_file(app: AppHandle, kind: String) -> Result<Response, String> {
@@ -89,15 +102,7 @@ async fn save_file(app: AppHandle, request: Request<'_>) -> Result<Option<String
             .ok_or("文件名无效")?
             .to_string_lossy()
             .into_owned();
-        let parent = path.parent().ok_or("保存位置无效")?;
-        let mut file =
-            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
-        file.write_all(&bytes).map_err(|error| error.to_string())?;
-        file.as_file()
-            .sync_all()
-            .map_err(|error| error.to_string())?;
-        file.persist(path)
-            .map_err(|error| error.error.to_string())?;
+        write_atomically(&path, &bytes).map_err(|error| error.to_string())?;
         Ok(Some(saved_name))
     })
     .await
@@ -114,8 +119,12 @@ fn main() {
             open_file,
             save_file,
             confirm_discard,
+            recovery::read_recovery,
+            recovery::write_recovery,
+            recovery::clear_recovery,
             codex::codex_models,
             codex::codex_chat,
+            codex::sketch::codex_generate_sketch,
             codex::codex_cancel,
             codex::codex_forget,
             local_repair::local_repair_status,

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, FileJson2, MessageCircle, Plus, RefreshCw, RotateCcw, Scan, Square, SquareDashed } from 'lucide-react';
-import { desktopCodex } from '../editor/codex';
+import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, FileJson2, MessageCircle, Plus, RefreshCw, RotateCcw, Scan, Square, SquareDashed, WandSparkles } from 'lucide-react';
+import { desktopCodex, type CodexMode } from '../editor/codex';
 import { type Rect } from '../editor/geometry';
 import { Action, IconButton } from './Controls';
 import { PanelPopover } from './PanelPopover';
@@ -10,7 +10,7 @@ interface Props {
   codex: ReturnType<typeof useCodex>;
   selection: Rect | null;
   busy: boolean;
-  submitMessage: (message: string) => void;
+  submitMessage: (message: string, mode: CodexMode) => void;
   reviewId?: string;
   proposalPanel: ReactNode;
   readProposal: () => void;
@@ -76,6 +76,9 @@ function CodexModelMenu({ codex }: { codex: Props['codex'] }) {
 
 export function CodexDock({ codex, selection, busy, submitMessage, reviewId, proposalPanel, readProposal }: Props) {
   const { draft, setDraft } = codex;
+  const [drawingMode, setDrawingMode] = useState<CodexMode>('chat');
+  const fromSketch = drawingMode === 'sketch';
+  const sendLabel = fromSketch ? '生成草图候选' : '发送给 Codex';
   const history = useRef<HTMLDivElement>(null);
   const canSend = !busy && !codex.phase && codex.connection === 'ready' && Boolean(codex.model && draft.trim());
   useEffect(() => {
@@ -86,7 +89,7 @@ export function CodexDock({ codex, selection, busy, submitMessage, reviewId, pro
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!canSend) return;
-    submitMessage(draft.trim());
+    submitMessage(draft.trim(), drawingMode);
     setDraft('');
   }
 
@@ -119,11 +122,18 @@ export function CodexDock({ codex, selection, busy, submitMessage, reviewId, pro
       {proposalPanel}
     </div>
     {desktopCodex && <form className="codex-composer" onSubmit={submit}>
-      <div className="codex-scope" title="发送时附带当前画布和选区裁图">
-        {selection ? <SquareDashed size={14} /> : <Scan size={14} />}
-        {selection ? '画布 + 选区 · ' + selection.width + ' × ' + selection.height + ' px' : '当前画布'}
+      <div className="inline-actions">
+        <div className="codex-scope" title={fromSketch ? '将草图发送给 Codex 作为生成参考' : '发送时附带当前画布和选区裁图'}>
+          {selection ? <SquareDashed size={14} /> : <Scan size={14} />}
+          {selection ? (fromSketch ? '选区草图' : '画布 + 选区') + ' · ' + selection.width + ' × ' + selection.height + ' px'
+            : fromSketch ? '整幅草图' : '当前画布'}
+        </div>
+        <button className={'button' + (fromSketch ? ' primary' : '')} type="button" aria-pressed={fromSketch}
+          disabled={busy || Boolean(codex.phase)} onClick={() => setDrawingMode(fromSketch ? 'chat' : 'sketch')}>
+          <WandSparkles size={14} />草图生成
+        </button>
       </div>
-      <textarea aria-label="发给 Codex" placeholder="想怎么改？" rows={2} maxLength={5000} value={draft}
+      <textarea aria-label={fromSketch ? '草图生成描述' : '发给 Codex'} placeholder={fromSketch ? '描述想生成的画面…' : '想怎么改？'} rows={2} maxLength={5000} value={draft}
         onChange={event => setDraft(event.currentTarget.value)} onKeyDown={event => {
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
             event.preventDefault();
@@ -135,7 +145,7 @@ export function CodexDock({ codex, selection, busy, submitMessage, reviewId, pro
         <CodexModelMenu codex={codex} />
         {codex.phase
           ? <IconButton icon={Square} className="codex-send" label="停止 Codex" onClick={codex.stop} disabled={codex.phase === '正在停止…'} />
-          : <button className="icon-button codex-send" type="submit" aria-label="发送给 Codex" title="发送给 Codex" disabled={!canSend}>
+          : <button className="icon-button codex-send" type="submit" aria-label={sendLabel} title={sendLabel} disabled={!canSend}>
             <ArrowUp size={18} strokeWidth={2} />
           </button>}
       </div>

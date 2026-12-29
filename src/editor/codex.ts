@@ -6,6 +6,7 @@ import { type Mask } from './mask';
 import { captureCanvas } from './renderer';
 
 export const desktopCodex = isTauri();
+export type CodexMode = 'chat' | 'sketch';
 
 export interface CodexModel {
   model: string;
@@ -24,7 +25,7 @@ export interface CodexTurn {
   review?: string;
 }
 
-interface Progress { requestId: string; phase: 'connecting' | 'thinking' }
+interface Progress { requestId: string; phase: 'connecting' | 'thinking' | 'generating' }
 interface Reply { reply: string; proposal: unknown }
 
 function dataUrl(blob: Blob): Promise<string> {
@@ -63,6 +64,10 @@ export function askCodex(request: Awaited<ReturnType<typeof codexSnapshot>> & {
   requestId: string; conversationId: string; model: string; effort?: string; message: string; history: unknown;
 }) {
   return invoke<Reply>('codex_chat', { request });
+}
+
+export function generateSketch(request: { requestId: string; model: string; message: string; sketch: string }) {
+  return invoke<ArrayBuffer>('codex_generate_sketch', { request });
 }
 
 export function stopCodex(requestId: string) {

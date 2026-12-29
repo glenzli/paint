@@ -1,3 +1,5 @@
+import { blendColorGlsl } from './blend';
+
 export const rasterVertex = [
   '#version 300 es',
   'layout(location=0) in vec2 position;',
@@ -31,9 +33,20 @@ export const rasterFragment = [
   'in vec2 maskPosition;',
   'out vec4 pixel;',
   'uniform sampler2D image;',
+  'uniform sampler2D backdrop;',
   'uniform float opacity;',
   maskSampling,
-  'void main() { pixel = texture(image, uv) * opacity * (useCoverage ? maskAt(maskPosition) : 1.0); }',
+  blendColorGlsl,
+  `void main() {
+    vec4 source = texture(image, uv) * opacity * (useCoverage ? maskAt(maskPosition) : 1.0);
+    if (layerBlend == 0) { pixel = source; return; }
+    vec4 base = texelFetch(backdrop, ivec2(gl_FragCoord.xy), 0);
+    if (source.a == 0.0) { pixel = base; return; }
+    if (base.a == 0.0) { pixel = source; return; }
+    vec3 mixed = blendColor(clamp(base.rgb / base.a, 0.0, 1.0), clamp(source.rgb / source.a, 0.0, 1.0));
+    pixel = vec4(base.rgb * (1.0 - source.a) + source.rgb * (1.0 - base.a) + mixed * base.a * source.a,
+      source.a + base.a * (1.0 - source.a));
+  }`,
 ].join('\n');
 
 export const screenVertex = [
