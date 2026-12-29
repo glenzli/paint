@@ -5,11 +5,13 @@ import { type Brush as BrushSettings } from '../editor/brush';
 import { adjustmentLabel, type AdjustmentType } from '../editor/adjustments';
 import { blendModes } from '../editor/blend';
 import { layerMask, setLayerMask, type Layer } from '../editor/document';
+import { placementScale } from '../editor/geometry';
 import { type Mask } from '../editor/mask';
 import { type EditorSnapshot, type EditorStore } from '../editor/store';
 import { AdjustmentInspector, AdjustmentPicker } from './AdjustmentInspector';
 import { Action, IconButton, Range } from './Controls';
 import { PanelPopover } from './PanelPopover';
+import { TransformControls } from './TransformControls';
 import { isRetouch, type Tool } from './tools';
 
 const presets = {
@@ -88,8 +90,9 @@ export function Inspector(props: Props) {
               {tool === 'brush' && <input type="color" aria-label="画笔颜色" value={brush.color} onChange={event => updateBrush({ color: event.currentTarget.value })} />}
             </div>}
           </section> : <section className="inspector-block">
-            <div className="section-heading"><h2>{selection ? '选区' : '变换'}</h2></div>
-            {selection ? <p className="secondary">{selection.width} × {selection.height} px</p> : null}
+            <div className="section-heading"><h2>{tool !== 'transform' && selection ? '选区' : '变换'}</h2></div>
+            {tool !== 'transform' && selection ? <p className="secondary">{Math.round(selection.width)} × {Math.round(selection.height)} px</p> : null}
+            {tool === 'transform' && layer?.kind === 'raster' && <TransformControls key={layer.id} layer={layer} editor={editor} />}
             <div className="inline-actions">
               <IconButton icon={FlipHorizontal2} label="水平翻转图层" disabled={layer?.kind !== 'raster' || layer.locked}
                 onClick={() => layer && editor.editLayer(layer.id, '水平翻转图层', value => value.kind === 'raster'
@@ -105,9 +108,10 @@ export function Inspector(props: Props) {
         {tab === 'edit' && tool !== 'repair' && tool !== 'subject' && layer && <section className="inspector-block">
           <div className="section-heading"><h2>图层蒙版</h2>{mask && <span className="secondary">{mask.edits?.some(edit => edit.shape.kind === 'raster')
             ? '主体蒙版' : mask.edits ? '路径选区' : '矩形区域'}</span>}</div>
-          {mask && <Range label="蒙版羽化" min={0} max={500} value={feather} disabled={layer.locked} display={feather + ' px'}
+          {mask && <Range label="蒙版羽化" min={0} max={500} value={Math.min(500, feather)} disabled={layer.locked} display={Number(feather.toFixed(1)) + ' px'}
             change={value => editor.previewLayer(layer.id, '蒙版羽化', current => current.kind === 'adjustment'
-              ? { ...current, feather: value } : current.mask ? { ...current, mask: { ...current.mask, feather: value } } : current)}
+              ? { ...current, feather: value } : current.mask
+                ? { ...current, mask: { ...current.mask, feather: value / placementScale(current.placement) } } : current)}
             commit={() => editor.commitPreview()} />}
           {!editingMask && <div className="inline-actions mask-actions">
             <Action icon={Paintbrush} disabled={layer.locked || !layer.visible} onClick={editLayerMask}>{mask ? '编辑蒙版' : '添加蒙版'}</Action>

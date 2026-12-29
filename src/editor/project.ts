@@ -2,7 +2,7 @@ import { numericEffect, parseAdjustment, type AdjustmentEffect } from './adjustm
 import { parseBlendMode } from './blend';
 import { cubeAssetType, unpackCube, type Cube } from './cube';
 import { type AdjustmentLayer, type Layer, type PaintDocument, type RasterLayer, newId } from './document';
-import { type Placement, type Rect } from './geometry';
+import { maxLayerScale, minLayerScale, type Placement, type Rect } from './geometry';
 import { parseMask, type Mask, type MaskEdit, type MaskRaster, type MaskShape } from './mask';
 import { checkImageSize, decodeImage, encodeCanvas, loadSource, RasterSurface, TILE_SIZE, type RasterTile } from './raster';
 import { dictionary, numberIn } from './validation';
@@ -102,8 +102,7 @@ export async function encodeProject(doc: PaintDocument) {
     layers.push({ ...metadata, mask, width: surface.width, height: surface.height, source, tiles });
   }
 
-  const version = layers.some(layer => layer.blendMode && layer.blendMode !== 'normal') ? 5 : maskAssets.size ? 4 : 3;
-  const manifest = new TextEncoder().encode(JSON.stringify({ version, name: doc.name, frame: doc.frame, layers }));
+  const manifest = new TextEncoder().encode(JSON.stringify({ version: 6, projectId: doc.projectId, name: doc.name, frame: doc.frame, layers }));
   if (manifest.length > MAX_MANIFEST || size + manifest.length + 8 > MAX_FILE_BYTES) {
     throw new Error('项目超过可保存的大小。');
   }
@@ -132,11 +131,32 @@ function rectFrom(value: unknown): Rect {
   return { x: numberIn(data.x, -1e7, 1e7), y: numberIn(data.y, -1e7, 1e7), width, height };
 }
 
-function parsePlacement(value: unknown): Placement {
+function parsePlacement(value: unknown, affine: boolean): Placement {
   const data = dictionary(value);
   const turn = numberIn(data.turn, 0, 3);
   if (!Number.isInteger(turn)) throw new Error('图层旋转值无效。');
-  return { x: numberIn(data.x, -1e7, 1e7), y: numberIn(data.y, -1e7, 1e7), turn, flipX: fileFlag(data.flipX), flipY: fileFlag(data.flipY) };
+  return { x: numberIn(data.x, -1e7, 1e7), y: numberIn(data.y, -1e7, 1e7), turn,
+    flipX: fileFlag(data.flipX), flipY: fileFlag(data.flipY),
+    angle: affine && data.angle !== undefined ? numberIn(data.angle, -180, 180) : undefined,
+    scale: affine && data.scale !== undefined ? numberIn(data.scale, minLayerScale, maxLayerScale) : undefined };
+}
+
+function maskRectFrom(value: unknown): Rect {
+  const data = dictionary(value);
+  return { x: numberIn(data.x, -1e9, 1e9), y: numberIn(data.y, -1e9, 1e9),
+    width: numberIn(data.width, 1e-8, 1e9), height: numberIn(data.height, 1e-8, 1e9) };
+}
+
+async function projectIdentity(value: unknown, version: number, manifest: ArrayBuffer) {
+  if (version < 6) {
+    if (!crypto.subtle) return newId();
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', manifest));
+    return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+  if (typeof value !== 'string' || !/^(?:[0-9a-f]{64}|\d{1,10}-\d{1,10}-\d{1,10})$/.test(value)) {
+    throw new Error('项目标识无效。');
+  }
+  return value;
 }
 
 export async function isProject(blob: Blob) {
@@ -150,9 +170,11 @@ export async function decodeProject(blob: Blob): Promise<PaintDocument> {
   const manifestSize = header.getUint32(4, true);
   const assetsStart = 8 + manifestSize;
   if (manifestSize > MAX_MANIFEST || assetsStart > blob.size) throw new Error('项目清单大小无效。');
-  const manifest = dictionary(JSON.parse(await blob.slice(8, assetsStart).text()));
+  const manifestBytes = await blob.slice(8, assetsStart).arrayBuffer();
+  const manifest = dictionary(JSON.parse(new TextDecoder().decode(manifestBytes)));
   const version = manifest.version;
-  if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5) throw new Error('此项目版本暂不支持。');
+  if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== 6) throw new Error('此项目版本暂不支持。');
+  const projectId = await projectIdentity(manifest.projectId, version, manifestBytes);
   const frame = rectFrom(manifest.frame);
   if (!Array.isArray(manifest.layers) || manifest.layers.length > 256) throw new Error('项目中的图层清单无效。');
 
@@ -182,7 +204,7 @@ export async function decodeProject(blob: Blob): Promise<PaintDocument> {
     maskCache.set(cacheKey, raster);
     return raster;
   }
-  const readMask = (value: unknown) => parseMask(value, rectFrom, version >= 4 ? readMaskRaster : undefined);
+  const readMask = (value: unknown) => parseMask(value, version >= 6 ? maskRectFrom : rectFrom, version >= 4 ? readMaskRaster : undefined, version >= 6);
   const layers: Layer[] = [];
   for (const value of manifest.layers) {
     const data = dictionary(value);
@@ -217,7 +239,7 @@ export async function decodeProject(blob: Blob): Promise<PaintDocument> {
     const width = numberIn(data.width, 1, 8192);
     const height = numberIn(data.height, 1, 8192);
     checkImageSize(width, height);
-    const placement = parsePlacement(data.placement);
+    const placement = parsePlacement(data.placement, version >= 6);
     let source;
     if (data.source) {
       const asset = readAsset(data.source);
@@ -242,5 +264,5 @@ export async function decodeProject(blob: Blob): Promise<PaintDocument> {
     const mask = version >= 3 && data.mask != null ? await readMask(data.mask) : null;
     layers.push({ ...base, kind: 'raster', placement, surface, mask });
   }
-  return { id: newId(), name: fileText(manifest.name), frame, layers };
+  return { id: newId(), projectId, name: fileText(manifest.name), frame, layers };
 }

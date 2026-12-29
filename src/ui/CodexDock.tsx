@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, FileJson2, MessageCircle, Plus, RefreshCw, RotateCcw, Scan, Square, SquareDashed, WandSparkles } from 'lucide-react';
+import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, FileJson2, Layers3, MessageCircle, RefreshCw, RotateCcw, Scan, Square, SquareDashed, WandSparkles } from 'lucide-react';
 import { desktopCodex, type CodexMode } from '../editor/codex';
+import { type Layer } from '../editor/document';
 import { type Rect } from '../editor/geometry';
 import { Action, IconButton } from './Controls';
 import { PanelPopover } from './PanelPopover';
@@ -14,6 +15,8 @@ interface Props {
   reviewId?: string;
   proposalPanel: ReactNode;
   readProposal: () => void;
+  layers: readonly Layer[];
+  selectLayer: (id: string) => void;
 }
 
 const effortNames: Record<string, string> = {
@@ -74,12 +77,13 @@ function CodexModelMenu({ codex }: { codex: Props['codex'] }) {
   </PanelPopover>;
 }
 
-export function CodexDock({ codex, selection, busy, submitMessage, reviewId, proposalPanel, readProposal }: Props) {
+export function CodexDock({ codex, selection, busy, submitMessage, reviewId, proposalPanel, readProposal, layers, selectLayer }: Props) {
   const { draft, setDraft } = codex;
   const [drawingMode, setDrawingMode] = useState<CodexMode>('chat');
   const fromSketch = drawingMode === 'sketch';
   const sendLabel = fromSketch ? '生成草图候选' : '发送给 Codex';
   const history = useRef<HTMLDivElement>(null);
+  const layerNames = new Map(layers.map(layer => [layer.id, layer.name]));
   const canSend = !busy && !codex.phase && codex.connection === 'ready' && Boolean(codex.model && draft.trim());
   useEffect(() => {
     const panel = history.current;
@@ -98,8 +102,8 @@ export function CodexDock({ codex, selection, busy, submitMessage, reviewId, pro
       <h2><MessageCircle size={16} strokeWidth={1.75} />会话</h2>
       <div className="inline-actions">
         <IconButton icon={FileJson2} label="打开提案文件" onClick={readProposal} disabled={busy} />
-        {desktopCodex && <IconButton icon={Plus} label="新建 Codex 会话" onClick={codex.reset}
-          disabled={busy || Boolean(codex.phase) || codex.turns.length === 0} />}
+        {desktopCodex && <IconButton icon={RotateCcw} label="清空此项目的 Codex 会话" onClick={codex.reset}
+          disabled={busy || Boolean(codex.phase) || Boolean(reviewId) || codex.turns.length === 0} />}
       </div>
     </header>
     <div ref={history} className="codex-history" role="log" aria-label="会话记录">
@@ -118,6 +122,8 @@ export function CodexDock({ codex, selection, busy, submitMessage, reviewId, pro
         {turn.reply && <p className="codex-reply">{turn.reply}</p>}
         {turn.error && <p className="codex-error" role="status">{turn.error}</p>}
         {turn.review && <small className="codex-review-state">{turn.review}</small>}
+        {turn.acceptedLayers?.map(id => layerNames.has(id) && <button key={id} type="button" className="codex-layer-link"
+          disabled={busy} onClick={() => selectLayer(id)}><Layers3 size={13} />选择图层 · {layerNames.get(id)}</button>)}
       </article>)}
       {proposalPanel}
     </div>
@@ -125,7 +131,7 @@ export function CodexDock({ codex, selection, busy, submitMessage, reviewId, pro
       <div className="inline-actions">
         <div className="codex-scope" title={fromSketch ? '将草图发送给 Codex 作为生成参考' : '发送时附带当前画布和选区裁图'}>
           {selection ? <SquareDashed size={14} /> : <Scan size={14} />}
-          {selection ? (fromSketch ? '选区草图' : '画布 + 选区') + ' · ' + selection.width + ' × ' + selection.height + ' px'
+          {selection ? (fromSketch ? '选区草图' : '画布 + 选区') + ' · ' + Math.round(selection.width) + ' × ' + Math.round(selection.height) + ' px'
             : fromSketch ? '整幅草图' : '当前画布'}
         </div>
         <button className={'button' + (fromSketch ? ' primary' : '')} type="button" aria-pressed={fromSketch}
@@ -141,6 +147,7 @@ export function CodexDock({ codex, selection, busy, submitMessage, reviewId, pro
           }
         }} />
       {codex.phase && <p className="codex-working" role="status"><span aria-hidden="true" />{codex.phase}</p>}
+      {codex.historyError && <p className="codex-error" role="status">会话记录暂时无法保存在本机。</p>}
       <div className="codex-composer-actions">
         <CodexModelMenu codex={codex} />
         {codex.phase

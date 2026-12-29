@@ -17,6 +17,7 @@ export type MaskEdit = { mode: Exclude<MaskMode, 'replace'> | 'invert' | 'inters
 export interface Mask extends Rect {
   edits?: readonly MaskEdit[];
   feather?: number;
+  boundary?: readonly Point[];
 }
 
 export const MAX_MASK_POINTS = 4096;
@@ -36,7 +37,8 @@ function shapeBounds(shape: MaskShape): Rect {
 }
 
 function maskEdits(mask: Mask): readonly MaskEdit[] {
-  return mask.edits ?? [{ mode: 'add', shape: { kind: 'rect', rect: mask } }];
+  const edits = mask.edits ?? [{ mode: 'add', shape: { kind: 'rect', rect: mask } } as const];
+  return mask.boundary ? [...edits, { mode: 'intersect', shape: { kind: 'polygon', points: mask.boundary } }] : edits;
 }
 
 export function combineMask(frame: Rect, previous: Mask | null, shape: MaskShape, mode: MaskMode): Mask | null {
@@ -64,18 +66,37 @@ export function clipMask(mask: Mask, clip: Rect): Mask | null {
   if (!area) return null;
   if (area.x === mask.x && area.y === mask.y && area.width === mask.width && area.height === mask.height) return mask;
   return { ...area, feather: mask.feather,
-    edits: mask.edits && [...mask.edits, { mode: 'intersect', shape: { kind: 'rect', rect: area } }] };
+    edits: mask.edits && [...maskEdits(mask), { mode: 'intersect', shape: { kind: 'rect', rect: area } }] };
 }
 
-export function transformMask(mask: Mask, point: (value: Point) => Point): Mask {
-  const rect = (value: Rect) => bounds(corners(value).map(point));
-  return { ...rect(mask), feather: mask.feather, edits: mask.edits?.map(({ mode, shape }) => {
+function perimeter(rect: Rect) {
+  const [topLeft, topRight, bottomLeft, bottomRight] = corners(rect);
+  return [topLeft, topRight, bottomRight, bottomLeft];
+}
+
+function boxShape(points: Point[]): MaskShape {
+  const axisAligned = points.every((point, index) => {
+    const next = points[(index + 1) % points.length];
+    return Math.abs(next.x - point.x) < 1e-8 || Math.abs(next.y - point.y) < 1e-8;
+  });
+  return axisAligned ? { kind: 'rect', rect: bounds(points) } : { kind: 'polygon', points };
+}
+
+export function transformMask(mask: Mask, point: (value: Point) => Point, scale = 1): Mask {
+  const outline = (mask.boundary ?? perimeter(mask)).map(point);
+  const box = boxShape(outline);
+  const area = box.kind === 'rect' ? box.rect : bounds(outline);
+  const feather = mask.feather === undefined ? undefined : mask.feather * scale;
+  const edits = mask.edits?.map(({ mode, shape }): MaskEdit => {
     switch (shape.kind) {
-      case 'rect': return { mode, shape: { kind: 'rect', rect: rect(shape.rect) } };
+      case 'rect': return { mode, shape: boxShape(perimeter(shape.rect).map(point)) };
       case 'raster': return { mode, shape: { ...shape, origin: point(shape.origin), right: point(shape.right), bottom: point(shape.bottom) } };
-      default: return { mode, shape: { ...shape, points: shape.points.map(point) } };
+      case 'stroke': return { mode, shape: { ...shape, points: shape.points.map(point), diameter: shape.diameter * scale } };
+      case 'polygon': return { mode, shape: { ...shape, points: shape.points.map(point) } };
     }
-  }) };
+  });
+  if (box.kind === 'rect') return { ...area, feather, edits };
+  return { ...area, feather, edits: edits ?? [{ mode: 'add', shape: box }], boundary: outline };
 }
 
 const rasterCanvases = new WeakMap<MaskRaster, HTMLCanvasElement>();
@@ -142,6 +163,14 @@ function hardMask(mask: Mask, region: Rect, width: number, height: number) {
     ctx.beginPath();
     ctx.rect(mask.x, mask.y, mask.width, mask.height);
     ctx.clip();
+    if (mask.boundary) {
+      const [first, ...rest] = mask.boundary;
+      ctx.beginPath();
+      ctx.moveTo(first.x, first.y);
+      for (const point of rest) ctx.lineTo(point.x, point.y);
+      ctx.closePath();
+      ctx.clip();
+    }
     for (const edit of mask.edits) {
       ctx.globalCompositeOperation = edit.mode === 'subtract' ? 'destination-out' : edit.mode === 'intersect'
         ? 'destination-in' : edit.mode === 'invert' ? 'xor' : 'source-over';
@@ -192,16 +221,22 @@ export function rasterMask(mask: Mask, region: Rect, width: number, height: numb
 }
 
 export async function parseMask(value: unknown, rectFrom: (value: unknown) => Rect,
-  readRaster?: (value: unknown) => Promise<MaskRaster>): Promise<Mask> {
+  readRaster?: (value: unknown) => Promise<MaskRaster>, affine = false): Promise<Mask> {
   const box = rectFrom(value);
   const data = dictionary(value);
-  const feather = data.feather === undefined ? undefined : numberIn(data.feather, 0, 500);
+  const feather = data.feather === undefined ? undefined : numberIn(data.feather, 0, affine ? 16000 : 500);
   if (data.edits === undefined) return { ...box, feather };
-  if (!Array.isArray(data.edits) || !data.edits.length || data.edits.length > MAX_MASK_EDITS + 1) throw new Error('蒙版编辑清单无效。');
+  if (!Array.isArray(data.edits) || !data.edits.length || data.edits.length > MAX_MASK_EDITS + 2) throw new Error('蒙版编辑清单无效。');
+  const coordinateLimit = affine ? 1e9 : 1e7;
   const pointFrom = (value: unknown): Point => {
     const point = dictionary(value);
-    return { x: numberIn(point.x, -1e7, 1e7), y: numberIn(point.y, -1e7, 1e7) };
+    return { x: numberIn(point.x, -coordinateLimit, coordinateLimit), y: numberIn(point.y, -coordinateLimit, coordinateLimit) };
   };
+  let boundary: Point[] | undefined;
+  if (affine && data.boundary !== undefined) {
+    if (!Array.isArray(data.boundary) || data.boundary.length !== 4) throw new Error('蒙版边界无效。');
+    boundary = data.boundary.map(pointFrom);
+  }
   const edits = await Promise.all(data.edits.map(async (value): Promise<MaskEdit> => {
     const { mode, shape: raw } = dictionary(value);
     if (mode !== 'add' && mode !== 'subtract' && mode !== 'invert' && mode !== 'intersect') throw new Error('未知的蒙版操作。');
@@ -216,7 +251,7 @@ export async function parseMask(value: unknown, rectFrom: (value: unknown) => Re
     if (!Array.isArray(shape.points) || shape.points.length < min || shape.points.length > MAX_MASK_POINTS) throw new Error('蒙版路径长度无效。');
     const points = shape.points.map(pointFrom);
     return { mode, shape: shape.kind === 'polygon' ? { kind: 'polygon', points }
-      : { kind: 'stroke', points, diameter: numberIn(shape.diameter, 1, 256) } };
+      : { kind: 'stroke', points, diameter: numberIn(shape.diameter, affine ? 0.01 : 1, affine ? 8192 : 256) } };
   }));
-  return { ...box, feather, edits };
+  return { ...box, feather, boundary, edits };
 }

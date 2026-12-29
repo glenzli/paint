@@ -179,7 +179,7 @@ svg { flex: none; }
 .size-input input { width: 57px; height: 25px; color: var(--ink); font-variant-numeric: tabular-nums; }
 
 .canvas-stage { position: relative; min-height: 0; overflow: hidden; background: var(--canvas); touch-action: none; user-select: none; }
-.canvas-stage.tool-move { cursor: move; }
+.canvas-stage:is(.tool-move, .tool-transform) { cursor: move; }
 .canvas-stage.tool-hand { cursor: grab; }
 .canvas-stage.tool-hand.dragging { cursor: grabbing; }
 .canvas-stage:is(.tool-select, .tool-lasso, .tool-mask, .tool-subject, .tool-sample, .tool-crop,
@@ -195,6 +195,19 @@ svg { flex: none; }
   outline: 1px dashed #182838; outline-offset: -1px;
 }
 .marquee.crop-area { box-shadow: 0 0 0 500vmax #15192470; border: 1px solid #fff; outline: 1px solid #182838; }
+.layer-transform-box { position: absolute; border: 1px solid #73baff; box-shadow: 0 0 0 1px #102a43a0; pointer-events: none; }
+.transform-handle {
+  position: absolute; width: 13px; height: 13px; transform: translate(-50%, -50%); pointer-events: auto;
+  border: 1px solid #224c70; border-radius: 2px; background: #f4faff;
+}
+.transform-handle.top-left { left: 0; top: 0; cursor: nwse-resize; }
+.transform-handle.top-right { left: 100%; top: 0; cursor: nesw-resize; }
+.transform-handle.bottom-left { left: 0; top: 100%; cursor: nesw-resize; }
+.transform-handle.bottom-right { left: 100%; top: 100%; cursor: nwse-resize; }
+.transform-handle.rotate-handle { left: 50%; top: -23px; border-radius: 50%; cursor: grab; }
+.transform-handle.rotate-handle::after { content: ''; position: absolute; width: 1px; height: 17px; background: #73baff; left: 50%; top: 100%; }
+.transform-values { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.transform-values .size-input input { width: 60px; }
 .brush-cursor {
   position: absolute; z-index: 2; top: 0; left: 0; border: 1px solid #fff; border-radius: 100%;
   box-shadow: inset 0 0 0 1px #161b24, 0 0 0 1px #161b2490; pointer-events: none;
@@ -279,6 +292,11 @@ svg { flex: none; }
   background: var(--quiet);
 }
 .codex-user small, .codex-review-state { color: var(--secondary); font-size: 10px; }
+.codex-layer-link {
+  display: flex; align-items: center; gap: 5px; width: fit-content; max-width: 100%; padding: 2px 0;
+  color: var(--accent); font-size: 11px; text-align: left; overflow-wrap: anywhere;
+}
+.codex-layer-link:hover { text-decoration: underline; }
 .codex-user p, .codex-reply, .codex-error { white-space: pre-wrap; overflow-wrap: anywhere; }
 .codex-user p { margin-top: 3px; }
 .codex-reply { padding: 0 2px; }

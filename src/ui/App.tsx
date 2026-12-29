@@ -459,7 +459,7 @@ export function App() {
     editor.edit(pending.matchesSource ? '采用本地修复' : '采用协作提案', current => ({ ...current, layers: [...current.layers, ...layers] }),
       preferred?.id ?? editable?.id ?? layers.at(-1)?.id);
     const receipt = '已保留 ' + layers.map(item => item.name).join('、');
-    codex.markReview(pending.turnId, receipt);
+    codex.markReview(pending.turnId, receipt, layers.map(item => item.id));
     setReviews(items => items.filter(item => item.id !== pending.id));
     setMessage(receipt);
   }
@@ -483,7 +483,7 @@ export function App() {
     setMessage('');
     if (next === 'mask' || next === 'repair') setSelectionMode('add');
     else if (next === 'select' || next === 'lasso' || next === 'crop') setSelectionMode('replace');
-    if (next === 'repair' || next === 'subject' || isRetouch(next)) setTab('edit');
+    if (next === 'transform' || next === 'repair' || next === 'subject' || isRetouch(next)) setTab('edit');
   }
 
   function beginMaskEditing() {
@@ -574,6 +574,9 @@ export function App() {
         } else if (key === 'n') {
           event.preventDefault();
           beginNew();
+        } else if (key === 't') {
+          event.preventDefault();
+          chooseTool('transform');
         } else if (key === 'a') {
           event.preventDefault();
           setTool('select');
@@ -591,6 +594,7 @@ export function App() {
         if (exportMenu.current?.open) exportMenu.current.open = false;
         else if (subject.working) subject.stop();
         else if (activeMaskEdit) finishMaskEditing();
+        else if (tool === 'transform') chooseTool('move');
         else if (pending) discardProposal();
         else setSelection(null);
       } else if (key === 'enter' && tool === 'crop') {
@@ -709,7 +713,8 @@ export function App() {
         tab={tab} setTab={setTab} proposalPanel={proposalPanel} repairPanel={<LocalRepairPanel repair={repair} selection={selection} proposalPanel={proposalPanel} />}
         subjectPanel={<SubjectSelectionPanel connection={repair} subject={subject} />}
         collaboration={<CodexDock key={codex.conversationId} codex={codex} selection={selection} busy={disabled}
-          submitMessage={submitMessage} reviewId={pending?.id} proposalPanel={proposalPanel} readProposal={openProposal} />} />
+          submitMessage={submitMessage} reviewId={pending?.id} proposalPanel={proposalPanel} readProposal={openProposal}
+          layers={doc.layers} selectLayer={id => editor.select(id)} />} />
     </main>
     <footer className="statusbar">
       <div className="status-left">

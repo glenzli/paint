@@ -1,6 +1,15 @@
 export interface Point { x: number; y: number }
 export interface Rect extends Point { width: number; height: number }
-export interface Placement extends Point { turn: number; flipX: boolean; flipY: boolean }
+export interface Placement extends Point {
+  turn: number;
+  flipX: boolean;
+  flipY: boolean;
+  angle?: number;
+  scale?: number;
+}
+
+export const minLayerScale = 0.05;
+export const maxLayerScale = 16;
 
 export const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
@@ -32,18 +41,48 @@ export function turnPoint(point: Point, turn: number): Point {
   }
 }
 
+export function normalizeAngle(angle: number) {
+  return ((angle % 360 + 540) % 360) - 180;
+}
+
+export function placementAngle(place: Placement) {
+  return place.angle ?? normalizeAngle(place.turn * 90);
+}
+
+export function placementScale(place: Placement) {
+  return place.scale ?? 1;
+}
+
+export function withLayerAngle(place: Placement, degrees: number): Placement {
+  const angle = normalizeAngle(degrees);
+  return angle % 90 === 0
+    ? { ...place, turn: (angle / 90 + 4) % 4, angle: undefined }
+    : { ...place, turn: 0, angle };
+}
+
+function rotatePoint(point: Point, angle: number): Point {
+  if (angle % 90 === 0) return turnPoint(point, angle / 90);
+  const radians = angle * Math.PI / 180;
+  const cos = Math.cos(radians);
+  const sin = Math.sin(radians);
+  return { x: cos * point.x - sin * point.y, y: sin * point.x + cos * point.y };
+}
+
 export function toWorld(point: Point, place: Placement, size: { width: number; height: number }): Point {
   const halfW = size.width / 2;
   const halfH = size.height / 2;
-  const rotated = turnPoint({ x: (point.x - halfW) * (place.flipX ? -1 : 1), y: (point.y - halfH) * (place.flipY ? -1 : 1) }, place.turn);
+  const scale = placementScale(place);
+  const rotated = rotatePoint({ x: (point.x - halfW) * scale * (place.flipX ? -1 : 1),
+    y: (point.y - halfH) * scale * (place.flipY ? -1 : 1) }, placementAngle(place));
   return { x: place.x + halfW + rotated.x, y: place.y + halfH + rotated.y };
 }
 
 export function toLocal(point: Point, place: Placement, size: { width: number; height: number }): Point {
   const halfW = size.width / 2;
   const halfH = size.height / 2;
-  const rotated = turnPoint({ x: point.x - place.x - halfW, y: point.y - place.y - halfH }, -place.turn);
-  return { x: halfW + rotated.x * (place.flipX ? -1 : 1), y: halfH + rotated.y * (place.flipY ? -1 : 1) };
+  const scale = placementScale(place);
+  const rotated = rotatePoint({ x: point.x - place.x - halfW, y: point.y - place.y - halfH }, -placementAngle(place));
+  return { x: halfW + rotated.x / scale * (place.flipX ? -1 : 1), y: halfH + rotated.y / scale * (place.flipY ? -1 : 1) };
 }
 
 export function pixelRect(a: Point, b: Point): Rect {

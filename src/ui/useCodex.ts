@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { type Brush } from '../editor/brush';
 import { askCodex, codexModels, codexProgress, codexSnapshot, desktopCodex, forgetCodex, generateSketch, stopCodex,
   type CodexMode, type CodexModel, type CodexTurn } from '../editor/codex';
+import { persistCodexHistory, restoreCodexHistory } from '../editor/codex-history';
 import { newId, type PaintDocument } from '../editor/document';
 import { clipMask, type Mask } from '../editor/mask';
 import { appliesTo, buildProposal, buildSketchProposal, type Proposal } from '../editor/proposal';
@@ -9,9 +10,15 @@ import { type EditorSnapshot } from '../editor/store';
 
 type Connection = 'idle' | 'checking' | 'ready' | 'unavailable';
 interface Active { id: string; conversation: string; sent: boolean; stopped: boolean }
+interface Transcript { documentId: string; turns: CodexTurn[] }
 type ReceiveProposal = (proposal: Proposal, version: number, turnId: string) => void;
 type ModelChoice = { model: string; effort?: string };
 const modelPreference = 'paint-codex-model';
+const emptyTurns: CodexTurn[] = [];
+
+function loadTranscript(doc: PaintDocument): Transcript {
+  return { documentId: doc.id, turns: desktopCodex ? restoreCodexHistory(doc.projectId) : [] };
+}
 
 function storedChoice(): ModelChoice | null {
   try {
@@ -40,7 +47,9 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
   const efforts = optionsFor(option);
   const defaultEffort = option?.defaultReasoningEffort ?? efforts[0];
   const effort = choice?.model === model && choice.effort && efforts.includes(choice.effort) ? choice.effort : defaultEffort;
-  const [turns, setTurns] = useState<CodexTurn[]>([]);
+  const [transcript, setTranscript] = useState(() => loadTranscript(doc));
+  const [historyError, setHistoryError] = useState(false);
+  const turns = transcript.documentId === doc.id ? transcript.turns : emptyTurns;
   const [draft, setDraft] = useState('');
   const [phase, setPhase] = useState('');
   const [conversationId, setConversationId] = useState(newId);
@@ -84,7 +93,7 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
     return () => { void unsubscribe.then(remove => remove()).catch(() => undefined); };
   }, []);
 
-  const reset = useCallback(() => {
+  const restart = useCallback(() => {
     const current = active.current;
     const previousConversation = conversation.current;
     if (current?.sent) void stopCodex(current.id).catch(() => undefined);
@@ -92,17 +101,33 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
     const next = newId();
     conversation.current = next;
     setConversationId(next);
-    setTurns([]);
     setDraft('');
     setPhase('');
     if (desktopCodex) void forgetCodex(previousConversation).catch(() => undefined);
   }, []);
 
-  useEffect(() => {
+  const reset = useCallback(() => {
+    restart();
+    setTranscript({ documentId: documentId.current, turns: [] });
+  }, [restart]);
+
+  useLayoutEffect(() => {
     if (documentId.current === doc.id) return;
     documentId.current = doc.id;
-    reset();
-  }, [doc.id, reset]);
+    restart();
+    setTranscript(loadTranscript(doc));
+    setHistoryError(false);
+  }, [doc.id, doc.projectId, restart]);
+
+  useEffect(() => {
+    if (desktopCodex && transcript.documentId === doc.id) {
+      setHistoryError(!persistCodexHistory(doc.projectId, transcript.turns));
+    }
+  }, [doc.id, doc.projectId, transcript]);
+
+  function changeTurns(update: (previous: CodexTurn[]) => CodexTurn[]) {
+    setTranscript(previous => previous.documentId === doc.id ? { ...previous, turns: update(previous.turns) } : previous);
+  }
 
   useEffect(() => () => {
     const current = active.current;
@@ -121,11 +146,12 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
     const history = turns.filter(turn => turn.reply).slice(-8).map(turn => ({
       user: turn.user.slice(0, 900), reply: turn.reply?.slice(0, 900), scope: turn.scope, review: turn.review,
     }));
+    while (new TextEncoder().encode(JSON.stringify(history)).length > 40_000) history.shift();
     active.current = current;
-    const area = scope ? '选区 · ' + scope.width + ' × ' + scope.height + ' px' : '整个画布';
-    setTurns(previous => [...previous.slice(-79), { id: current.id, user: message, scope: mode === 'sketch' ? '草图生成 · ' + area : area }]);
+    const area = scope ? '选区 · ' + Math.round(scope.width) + ' × ' + Math.round(scope.height) + ' px' : '整个画布';
+    changeTurns(previous => [...previous.slice(-79), { id: current.id, user: message, scope: mode === 'sketch' ? '草图生成 · ' + area : area }]);
     setPhase('正在准备画布快照…');
-    const update = (patch: Partial<CodexTurn>) => setTurns(previous => previous.map(turn => turn.id === current.id ? { ...turn, ...patch } : turn));
+    const update = (patch: Partial<CodexTurn>) => changeTurns(previous => previous.map(turn => turn.id === current.id ? { ...turn, ...patch } : turn));
 
     try {
       const previousReview = history.filter(turn => turn.review).at(-1)?.review ?? null;
@@ -188,8 +214,8 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
     if (current.sent) void stopCodex(current.id).catch(() => undefined);
   }
 
-  function markReview(id: string | undefined, review: string) {
-    if (id) setTurns(previous => previous.map(turn => turn.id === id ? { ...turn, review } : turn));
+  function markReview(id: string | undefined, review: string, acceptedLayers?: string[]) {
+    if (id) changeTurns(previous => previous.map(turn => turn.id === id ? { ...turn, review, acceptedLayers } : turn));
   }
 
   function setModel(value: string) {
@@ -202,5 +228,5 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
   }
 
   return { connection, connectionError, connect, models, model, setModel, effort, defaultEffort, efforts, setEffort,
-    turns, draft, setDraft, phase, send, stop, reset, conversationId, markReview };
+    turns, historyError, draft, setDraft, phase, send, stop, reset, conversationId, markReview };
 }

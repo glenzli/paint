@@ -23,6 +23,7 @@ export interface CodexTurn {
   reply?: string;
   error?: string;
   review?: string;
+  acceptedLayers?: string[];
 }
 
 interface Progress { requestId: string; phase: 'connecting' | 'thinking' | 'generating' }

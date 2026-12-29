@@ -1,5 +1,5 @@
 import { type RasterLayer } from './document';
-import { clamp, intersection, pixelRect, toLocal, type Point, type Rect } from './geometry';
+import { clamp, intersection, pixelRect, placementScale, toLocal, type Point, type Rect } from './geometry';
 import { rasterMask, transformMask, type Mask } from './mask';
 import { context2D, makeCanvas } from './raster';
 import { type PixelChange } from './store';
@@ -26,9 +26,11 @@ export class BrushStroke {
   private mask: Mask | null;
   private maskTiles = new Map<number, HTMLCanvasElement>();
   private stampCanvas: HTMLCanvasElement | null = null;
+  private readonly localScale: number;
 
   constructor(private layer: RasterLayer, private brush: Brush, clip: Mask, private erase = false) {
-    const shape = transformMask(clip, point => toLocal(point, layer.placement, layer.surface));
+    this.localScale = 1 / placementScale(layer.placement);
+    const shape = transformMask(clip, point => toLocal(point, layer.placement, layer.surface), this.localScale);
     this.clip = intersection(layer.surface.bounds, shape);
     this.mask = shape.edits || shape.feather ? shape : null;
   }
@@ -36,7 +38,7 @@ export class BrushStroke {
   add(world: StrokePoint) {
     if (!this.clip) return;
     const local = { ...toLocal(world, this.layer.placement, this.layer.surface), pressure: world.pressure };
-    const spacing = Math.max(0.65, this.brush.size * 0.13);
+    const spacing = Math.max(0.65, this.brush.size * 0.13) * this.localScale;
     if (!this.last) {
       this.stamp(local);
       this.distanceToNext = spacing;
@@ -58,7 +60,7 @@ export class BrushStroke {
 
   private stamp({ x, y, pressure }: StrokePoint) {
     const { surface } = this.layer;
-    const radius = this.brush.size * (this.brush.pressure ? 0.25 + 0.75 * clamp(pressure, 0, 1) : 1) / 2;
+    const radius = this.brush.size * this.localScale * (this.brush.pressure ? 0.25 + 0.75 * clamp(pressure, 0, 1) : 1) / 2;
     const area = intersection(this.clip!, { x: x - radius - 1, y: y - radius - 1, width: 2 * radius + 2, height: 2 * radius + 2 });
     if (!area) return;
     for (const key of surface.keys(area)) {

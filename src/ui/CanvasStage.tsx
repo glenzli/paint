@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
 import { BrushStroke, type Brush } from '../editor/brush';
 import { type PaintDocument, type RasterLayer } from '../editor/document';
-import { clamp, intersection, pixelRect, type Point, type Rect } from '../editor/geometry';
+import { clamp, corners, intersection, maxLayerScale, minLayerScale, pixelRect, placementAngle, placementScale, toLocal, toWorld,
+  type Placement, type Point, type Rect, withLayerAngle } from '../editor/geometry';
 import { clipMask, combineMask, MAX_MASK_POINTS, rasterMask, type Mask, type MaskMode } from '../editor/mask';
 import { context2D } from '../editor/raster';
 import { CanvasRenderer } from '../editor/renderer';
@@ -9,13 +10,42 @@ import { type RetouchMode } from '../editor/retouch';
 import { type EditorStore } from '../editor/store';
 import { hasBrushSize, isRetouch, textInput, type Tool } from './tools';
 
+type TransformDrag = { kind: 'transform'; pointer: number; layer: RasterLayer; start: Point; handle: 'rotate' | number };
 type Gesture =
   | { kind: 'brush'; pointer: number; stroke: BrushStroke }
   | { kind: 'move'; pointer: number; start: Point; layer: RasterLayer }
+  | TransformDrag
   | { kind: 'pan'; pointer: number; start: Point; pan: Point }
   | { kind: 'rect'; pointer: number; start: Point; mode: MaskMode }
   | { kind: 'path'; pointer: number; points: Point[]; tool: 'lasso' | 'mask' | 'repair'; mode: MaskMode }
   | { kind: 'retouch'; pointer: number; points: Point[]; tool: RetouchMode; donor: Point };
+
+const cornerNames = ['top-left', 'top-right', 'bottom-left', 'bottom-right'];
+
+function dragPlacement(drag: TransformDrag, point: Point, snap: boolean): Placement {
+  const { layer, handle, start } = drag;
+  const base = layer.placement;
+  const { width, height } = layer.surface;
+  if (handle === 'rotate') {
+    const center = { x: base.x + width / 2, y: base.y + height / 2 };
+    const before = Math.atan2(start.y - center.y, start.x - center.x);
+    const after = Math.atan2(point.y - center.y, point.x - center.x);
+    const angle = placementAngle(base) + (after - before) * 180 / Math.PI;
+    return withLayerAngle(base, snap ? Math.round(angle / 15) * 15 : angle);
+  }
+  const positions = corners(layer.surface.bounds);
+  const opposite = positions[3 - handle];
+  const unflipped = { ...base, flipX: false, flipY: false };
+  const anchor = toWorld(opposite, unflipped, layer.surface);
+  const corner = toWorld(positions[handle], unflipped, layer.surface);
+  const dx = corner.x - anchor.x;
+  const dy = corner.y - anchor.y;
+  const delta = ((point.x - start.x) * dx + (point.y - start.y) * dy) / (dx * dx + dy * dy);
+  const scale = clamp(placementScale(base) * (1 + delta), minLayerScale, maxLayerScale);
+  const placed = { ...base, scale };
+  const newAnchor = toWorld(opposite, { ...placed, flipX: false, flipY: false }, layer.surface);
+  return { ...placed, x: base.x + anchor.x - newAnchor.x, y: base.y + anchor.y - newAnchor.y };
+}
 
 export interface ZoomRequest { id: number; kind: 'fit' | 'actual' | 'in' | 'out' }
 
@@ -256,6 +286,23 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
     };
   }, []);
 
+  useEffect(() => {
+    function cancelTransform(event: KeyboardEvent) {
+      const active = gesture.current;
+      if (event.key !== 'Escape' || active?.kind !== 'transform') return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      gesture.current = null;
+      const element = stage.current;
+      if (element?.hasPointerCapture(active.pointer)) element.releasePointerCapture(active.pointer);
+      editor.cancelPreview();
+      setDragging(false);
+      onGesture(false);
+    }
+    window.addEventListener('keydown', cancelTransform, true);
+    return () => window.removeEventListener('keydown', cancelTransform, true);
+  }, [editor, onGesture]);
+
   function screenPoint(event: { clientX: number; clientY: number }) {
     const rect = stage.current!.getBoundingClientRect();
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
@@ -326,7 +373,16 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
         onMessage('请选择一个可见、未锁定的像素图层。');
         return;
       }
-      if (tool === 'move') {
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const transform = tool === 'transform' ? target?.dataset.transformHandle : undefined;
+      if (transform !== undefined) {
+        gesture.current = { kind: 'transform', pointer, start: point, layer: selected,
+          handle: transform === 'rotate' ? 'rotate' : Number(transform) };
+      } else if (tool === 'move' || tool === 'transform') {
+        if (tool === 'transform') {
+          const local = toLocal(point, selected.placement, selected.surface);
+          if (local.x < 0 || local.y < 0 || local.x > selected.surface.width || local.y > selected.surface.height) return;
+        }
         gesture.current = { kind: 'move', pointer, start: point, layer: selected };
       } else {
         const clip = selection ? clipMask(selection, doc.frame) : doc.frame;
@@ -358,6 +414,12 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
     } else if (active.kind === 'pan') {
       const point = screenPoint(event);
       setCamera({ scale: camera.scale, pan: { x: active.pan.x + point.x - active.start.x, y: active.pan.y + point.y - active.start.y } });
+    } else if (active.kind === 'transform') {
+      const placement = dragPlacement(active, worldPoint(event), event.shiftKey);
+      editor.previewLayer(active.layer.id, '变换图层', layer => layer.kind === 'raster' &&
+        (placement.x !== layer.placement.x || placement.y !== layer.placement.y ||
+          placementAngle(placement) !== placementAngle(layer.placement) || placementScale(placement) !== placementScale(layer.placement))
+        ? { ...layer, placement } : layer);
     } else {
       const point = worldPoint(event);
       const old = active.layer.placement;
@@ -384,7 +446,7 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
         if (change) editor.commitPixels(tool === 'erase' ? '橡皮擦' : '画笔笔画', change);
         schedule();
       }
-    } else if (active.kind === 'move') {
+    } else if (active.kind === 'move' || active.kind === 'transform') {
       if (cancel) editor.cancelPreview();
       else editor.commitPreview();
     } else if (active.kind === 'rect') {
@@ -421,6 +483,15 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
     points.push(point);
   }
 
+  const transformLayer = tool === 'transform' && !grabKey && selected?.visible && !selected.locked ? selected : null;
+  const placement = transformLayer?.placement;
+  const transformBox = transformLayer && placement && (() => {
+    const { width, height } = transformLayer.surface;
+    const factor = placementScale(placement);
+    return displayRect({ x: placement.x + width * (1 - factor) / 2, y: placement.y + height * (1 - factor) / 2,
+      width: width * factor, height: height * factor });
+  })();
+
   return <div ref={stage} className={'canvas-stage tool-' + (grabKey ? 'hand' : tool) + (dragging ? ' dragging' : '')}
     onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={event => end(event)}
     onPointerCancel={event => end(event, true)} onLostPointerCapture={event => end(event, true)}
@@ -436,6 +507,11 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
     <canvas ref={overlay} className="render-surface selection-overlay" aria-hidden="true" />
     {(rectPreview || (selection && (!selection.edits || tool === 'crop') && !hideSelection && !fillSelection)) && <div className={'marquee' + (tool === 'crop' ? ' crop-area' : '')}
       style={displayRect(rectPreview ?? selection!)} />}
+    {transformBox && placement && <div className="layer-transform-box" aria-hidden="true"
+      style={{ ...transformBox, transform: 'rotate(' + placementAngle(placement) + 'deg)' }}>
+      {cornerNames.map((name, index) => <span key={name} className={'transform-handle ' + name} data-transform-handle={index} />)}
+      <span className="transform-handle rotate-handle" data-transform-handle="rotate" />
+    </div>}
     {donor && isRetouch(tool) && <div className="retouch-source-marker" style={{ left: (donor.x - view.x) * scale, top: (donor.y - view.y) * scale }} />}
     <div ref={cursor} className="brush-cursor" hidden />
   </div>;

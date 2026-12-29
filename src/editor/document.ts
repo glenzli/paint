@@ -1,4 +1,4 @@
-import { toLocal, toWorld, turnPoint, type Placement, type Rect } from './geometry';
+import { placementAngle, placementScale, toLocal, toWorld, turnPoint, withLayerAngle, type Placement, type Rect } from './geometry';
 import { transformMask, type Mask } from './mask';
 import { adjustmentLabel, type AdjustmentEffect } from './adjustments';
 import { type BlendMode } from './blend';
@@ -21,6 +21,7 @@ export type Layer = RasterLayer | AdjustmentLayer;
 
 export interface PaintDocument {
   id: string;
+  projectId: string;
   name: string;
   frame: Rect;
   layers: Layer[];
@@ -54,25 +55,29 @@ export function layerMask(layer: Layer): Mask | null {
   if (layer.kind === 'adjustment') {
     return (layer.mask.feather ?? 0) === layer.feather ? layer.mask : { ...layer.mask, feather: layer.feather };
   }
-  const mask = worldMasks.get(layer) ?? transformMask(layer.mask, point => toWorld(point, layer.placement, layer.surface));
+  const mask = worldMasks.get(layer) ?? transformMask(layer.mask, point => toWorld(point, layer.placement, layer.surface),
+    placementScale(layer.placement));
   worldMasks.set(layer, mask);
   return mask;
 }
 
 export function setLayerMask(layer: Layer, mask: Mask | null): Layer {
   return layer.kind === 'adjustment' ? { ...layer, mask, feather: mask?.feather ?? 0 }
-    : { ...layer, mask: mask && transformMask(mask, point => toLocal(point, layer.placement, layer.surface)) };
+    : { ...layer, mask: mask && transformMask(mask, point => toLocal(point, layer.placement, layer.surface),
+      1 / placementScale(layer.placement)) };
 }
 
 export function blankDocument(name = '未命名', width = 1600, height = 1200): PaintDocument {
   checkImageSize(width, height);
   const frame = { x: 0, y: 0, width, height };
-  return { id: newId(), name, frame, layers: [pixels('图层 1', frame)] };
+  const id = newId();
+  return { id, projectId: id, name, frame, layers: [pixels('图层 1', frame)] };
 }
 
 export function imageDocument(name: string, source: ImageSource): PaintDocument {
   const frame = { x: 0, y: 0, width: source.image.naturalWidth, height: source.image.naturalHeight };
-  return { id: newId(), name, frame, layers: [{ ...pixels('原图', frame, source), locked: true }] };
+  const id = newId();
+  return { id, projectId: id, name, frame, layers: [{ ...pixels('原图', frame, source), locked: true }] };
 }
 
 export function rotateDocument(doc: PaintDocument, turn: number): PaintDocument {
@@ -82,7 +87,8 @@ export function rotateDocument(doc: PaintDocument, turn: number): PaintDocument 
       if (layer.kind === 'adjustment') return { ...layer, mask: layer.mask ? transformMask(layer.mask, rotatePoint) : null };
       const { width, height } = layer.surface;
       const center = turnPoint({ x: layer.placement.x + width / 2, y: layer.placement.y + height / 2 }, turn);
-      return { ...layer, placement: { ...layer.placement, x: center.x - width / 2, y: center.y - height / 2, turn: (layer.placement.turn + turn + 4) % 4 } };
+      const placement = withLayerAngle(layer.placement, placementAngle(layer.placement) + turn * 90);
+      return { ...layer, placement: { ...placement, x: center.x - width / 2, y: center.y - height / 2 } };
     }),
   };
 }

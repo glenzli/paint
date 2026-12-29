@@ -1,7 +1,8 @@
-import { Brush, Crop, Eraser, Focus, Hand, Lasso, MousePointer2, Paintbrush, Pipette, Sparkles, SquareDashed, Stamp, WandSparkles } from 'lucide-react';
+import { Brush, Crop, Eraser, Focus, Hand, Lasso, MousePointer2, Paintbrush, Pipette, Scaling, Sparkles, SquareDashed, Stamp, WandSparkles } from 'lucide-react';
 
 export const tools = [
   { id: 'move', label: '移动', key: 'V', icon: MousePointer2 },
+  { id: 'transform', label: '变换图层', key: 'T', icon: Scaling },
   { id: 'select', label: '矩形选区', key: 'M', icon: SquareDashed },
   { id: 'lasso', label: '套索', key: 'L', icon: Lasso },
   { id: 'subject', label: '主体选择', key: 'W', icon: Focus },
