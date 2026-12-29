@@ -1,0 +1,72 @@
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { type Brush } from './brush';
+import { type PaintDocument } from './document';
+import { type Rect } from './geometry';
+import { captureCanvas } from './renderer';
+
+export const desktopCodex = isTauri();
+
+export interface CodexModel {
+  model: string;
+  displayName: string;
+  isDefault: boolean;
+}
+
+export interface CodexTurn {
+  id: string;
+  user: string;
+  scope: string;
+  reply?: string;
+  error?: string;
+  review?: string;
+}
+
+interface Progress { requestId: string; phase: 'connecting' | 'thinking' }
+interface Reply { reply: string; proposal: unknown }
+
+function dataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('无法编码画布快照。'));
+    reader.onerror = () => reject(new Error('无法编码画布快照。'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function codexSnapshot(doc: PaintDocument, selection: Rect | null, brush: Brush, previousReview: string | null) {
+  const { canvas, crop } = await captureCanvas(doc, selection);
+  const [image, detail] = await Promise.all([dataUrl(canvas), crop ? dataUrl(crop) : null]);
+  return {
+    canvas: image,
+    selection: detail,
+    context: {
+      canvas: { width: doc.frame.width, height: doc.frame.height },
+      selection: selection && { ...selection, x: selection.x - doc.frame.x, y: selection.y - doc.frame.y },
+      activeBrush: { color: brush.color, size: brush.size, hardness: brush.hardness, opacity: brush.opacity },
+      previousReview,
+    },
+  };
+}
+
+export function codexModels() {
+  return invoke<CodexModel[]>('codex_models');
+}
+
+export function codexProgress(handler: (progress: Progress) => void) {
+  return listen<Progress>('paint-codex-progress', event => handler(event.payload));
+}
+
+export function askCodex(request: Awaited<ReturnType<typeof codexSnapshot>> & {
+  requestId: string; conversationId: string; model: string; message: string; history: unknown;
+}) {
+  return invoke<Reply>('codex_chat', { request });
+}
+
+export function stopCodex(requestId: string) {
+  return invoke('codex_cancel', { requestId });
+}
+
+export function forgetCodex(conversationId: string) {
+  return invoke('codex_forget', { conversationId });
+}

@@ -1,0 +1,483 @@
+import { isTauri } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import {
+  Brush as BrushIcon, Check, ChevronDown, Download, FilePlus2, FolderOpen, Maximize, Minus, Moon, Plus,
+  Redo2, RotateCw, Save, Sun, Undo2,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
+import { defaultBrush } from '../editor/brush';
+import { adjustment, blankDocument, imageDocument, newId, neutralTone, pixels, rotateDocument } from '../editor/document';
+import { chooseFile, confirmDiscard, fileType, saveFile } from '../editor/files';
+import { intersection, type Rect } from '../editor/geometry';
+import { decodeProject, encodeProject, isProject, MAX_FILE_BYTES } from '../editor/project';
+import { appliesTo, readProposal, type Proposal } from '../editor/proposal';
+import { loadSource } from '../editor/raster';
+import { analyzeLevels, exportImage } from '../editor/renderer';
+import { EditorStore } from '../editor/store';
+import { CanvasStage, type ZoomRequest } from './CanvasStage';
+import { CodexDock, type ProposalReview } from './CodexDock';
+import { Action, IconButton } from './Controls';
+import { brushPreset, Inspector, type Preset } from './Inspector';
+import { textInput, tools, type Tool } from './tools';
+import { useCodex } from './useCodex';
+
+const native = isTauri();
+const demoURL = import.meta.env.BASE_URL + 'kingfisher.png';
+
+function displayName(file: File) {
+  return (file.name.replace(/\.[^.]+$/, '').trim() || '未命名').slice(0, 200);
+}
+
+function imageFile(file: File) {
+  return file.type ? file : new File([file], file.name, { type: fileType(file.name) });
+}
+
+function NewDocument({ close, create }: { close: () => void; create: (name: string, width: number, height: number) => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [error, setError] = useState('');
+  useEffect(() => dialog.current?.showModal(), []);
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    try {
+      create(String(data.get('name')).trim() || '未命名', Number(data.get('width')), Number(data.get('height')));
+      close();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }
+  }
+  return <dialog ref={dialog} aria-labelledby="new-title" onCancel={event => { event.preventDefault(); close(); }}>
+    <form className="new-form" onSubmit={submit}>
+      <h2 id="new-title">新建画布</h2>
+      <label>名称<input autoFocus name="name" defaultValue="未命名" maxLength={200} /></label>
+      <div className="dimensions">
+        <label>宽度（px）<input type="number" name="width" min="1" max="8192" defaultValue="1600" required /></label>
+        <label>高度（px）<input type="number" name="height" min="1" max="8192" defaultValue="1200" required /></label>
+      </div>
+      {error && <p role="alert" className="error-text">{error}</p>}
+      <div className="dialog-actions"><Action onClick={close}>取消</Action><button className="button primary" type="submit">创建</button></div>
+    </form>
+  </dialog>;
+}
+
+export function App() {
+  const [editor] = useState(() => new EditorStore());
+  const snapshot = useSyncExternalStore(editor.subscribe, editor.getSnapshot);
+  const { doc } = snapshot;
+  const layer = doc.layers.find(item => item.id === snapshot.selectedId);
+  const [tool, setTool] = useState<Tool>('brush');
+  const [brush, setBrush] = useState(defaultBrush);
+  const [preset, setPreset] = useState<Preset>('round');
+  const [selection, setSelection] = useState<Rect | null>(null);
+  const [zoom, setZoom] = useState(100);
+  const [zoomRequest, setZoomRequest] = useState<ZoomRequest>({ id: 0, kind: 'fit' });
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [gesture, setGesture] = useState(false);
+  const [newDialog, setNewDialog] = useState(false);
+  const [tab, setTab] = useState<'edit' | 'collaboration'>(native ? 'collaboration' : 'edit');
+  const [review, setReview] = useState<ProposalReview | null>(null);
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => localStorage.getItem('paint-theme') === 'dark' ? 'dark' : 'light');
+  const exportMenu = useRef<HTMLDetailsElement>(null);
+  const task = useRef(false);
+  const pending = review && appliesTo(review.proposal, doc) ? review : null;
+  const display = useMemo(() => pending && pending.kept.length
+    ? { ...doc, layers: [...doc.layers, ...pending.proposal.layers.filter(layer => pending.kept.includes(layer.id))] } : doc, [doc, pending]);
+  const codex = useCodex(doc, tab === 'collaboration', receiveProposal);
+
+  function receiveProposal(proposal: Proposal, version: number, turnId?: string) {
+    if (review?.turnId) codex.markReview(review.turnId, '已替换预览');
+    setReview({ proposal, kept: proposal.layers.map(layer => layer.id), version, turnId });
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const response = await fetch(demoURL);
+      if (!response.ok) throw new Error('无法读取示例扫描稿。');
+      const image = await loadSource(await response.blob());
+      if (cancelled || task.current || editor.getSnapshot().version !== 0) return;
+      const sample = imageDocument('翠鸟 · 扫描习作', image);
+      sample.layers[0].name = '原始扫描';
+      sample.layers.push(adjustment('纸面色调', null, { ...neutralTone, exposure: .05 }), pixels('补笔', sample.frame));
+      editor.replace(sample);
+    })().catch(error => { if (!cancelled) setMessage(error instanceof Error ? error.message : String(error)); });
+    return () => { cancelled = true; };
+  }, [editor]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem('paint-theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    if (native) {
+      const unsubscribe = getCurrentWindow().onCloseRequested(async event => {
+        if (task.current) { event.preventDefault(); return; }
+        if (!editor.getSnapshot().dirty) return;
+        try {
+          if (!await confirmDiscard(true)) event.preventDefault();
+        } catch (error) {
+          event.preventDefault();
+          setMessage(String(error));
+        }
+      });
+      return () => { void unsubscribe.then(stop => stop()).catch(() => undefined); };
+    }
+    function beforeUnload(event: BeforeUnloadEvent) {
+      if (editor.getSnapshot().dirty) event.preventDefault();
+    }
+    window.addEventListener('beforeunload', beforeUnload);
+    return () => window.removeEventListener('beforeunload', beforeUnload);
+  }, [editor]);
+
+  useEffect(() => {
+    function outside(event: globalThis.PointerEvent) {
+      const menu = exportMenu.current;
+      if (menu?.open && event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
+    }
+    window.addEventListener('pointerdown', outside);
+    return () => window.removeEventListener('pointerdown', outside);
+  }, []);
+
+  function requestZoom(kind: ZoomRequest['kind']) {
+    setZoomRequest(previous => ({ kind, id: previous.id + 1 }));
+  }
+
+  function run(command: () => Promise<void>) {
+    if (task.current || gesture) return;
+    task.current = true;
+    setBusy(true);
+    setMessage('');
+    void command().catch(error => setMessage(error instanceof Error ? error.message : String(error)))
+      .finally(() => {
+        task.current = false;
+        setBusy(false);
+      });
+  }
+
+  async function permitReplacement() {
+    return !editor.getSnapshot().dirty || await confirmDiscard();
+  }
+
+  function beginNew() {
+    run(async () => {
+      if (await permitReplacement()) setNewDialog(true);
+    });
+  }
+
+  function replace(document: typeof doc, saved: boolean) {
+    editor.replace(document, saved);
+    setReview(null);
+    setSelection(null);
+    requestZoom('fit');
+  }
+
+  async function openDocument(file: File) {
+    if (file.size > MAX_FILE_BYTES) throw new Error('文件超过 512 MB。');
+    const project = file.name.toLowerCase().endsWith('.paintdoc') || await isProject(file);
+    if (project) {
+      replace(await decodeProject(file), true);
+    } else {
+      const image = await loadSource(imageFile(file));
+      const imported = imageDocument(displayName(file), image);
+      imported.layers.push(pixels('补笔', imported.frame));
+      replace(imported, false);
+    }
+    setMessage('已打开 ' + file.name);
+  }
+
+  function open() {
+    run(async () => {
+      const file = await chooseFile('document');
+      if (file && await permitReplacement()) await openDocument(file);
+    });
+  }
+
+  function placeImage() {
+    run(async () => {
+      const file = await chooseFile('image');
+      if (!file) return;
+      if (file.size > MAX_FILE_BYTES) throw new Error('文件超过 512 MB。');
+      const source = await loadSource(imageFile(file));
+      editor.addLayer(pixels(displayName(file), editor.getSnapshot().doc.frame, source), '置入图片');
+      setTab('edit');
+    });
+  }
+
+  function save() {
+    run(async () => {
+      editor.commitPreview();
+      const current = editor.getSnapshot();
+      const name = current.doc.name + '.paintdoc';
+      const saved = await saveFile(await encodeProject(current.doc), name);
+      if (saved) {
+        editor.markSaved(current.doc.id, current.version);
+        setMessage('已保存 ' + saved);
+      }
+    });
+  }
+
+  function exportFile(type: 'image/png' | 'image/jpeg') {
+    if (exportMenu.current) exportMenu.current.open = false;
+    run(async () => {
+      editor.commitPreview();
+      const current = editor.getSnapshot().doc;
+      const name = current.name + (type === 'image/png' ? '.png' : '.jpg');
+      const saved = await saveFile(await exportImage(current, type), name);
+      if (saved) setMessage('已导出 ' + saved);
+    });
+  }
+
+  function addRaster() {
+    const count = doc.layers.filter(item => item.kind === 'raster').length;
+    editor.addLayer(pixels('图层 ' + (count + 1), doc.frame), '新建像素图层');
+    setTab('edit');
+  }
+
+  function addAdjustment() {
+    editor.addLayer(adjustment('色调调整', selection), '新建调整图层');
+    setTab('edit');
+  }
+
+  function autoLevels() {
+    run(async () => {
+      editor.commitPreview();
+      const current = editor.getSnapshot();
+      const index = current.doc.layers.findIndex(item => item.id === current.selectedId);
+      const selected = current.doc.layers[index];
+      const mask = (selected?.kind === 'adjustment' ? selected.mask : null) ?? selection;
+      const region = mask ? intersection(mask, current.doc.frame) : current.doc.frame;
+      const count = selected?.kind === 'adjustment' ? index : index < 0 ? current.doc.layers.length : index + 1;
+      const levels = region ? analyzeLevels({ ...current.doc, layers: current.doc.layers.slice(0, count) }, region) : null;
+      if (!levels) { setMessage('当前区域的色阶范围不足，无法自动调整。'); return; }
+      if (selected?.kind === 'adjustment' && !selected.locked) {
+        editor.editLayer(selected.id, '自动色阶', item => item.kind === 'adjustment' ? { ...item, mask, tone: { ...item.tone, ...levels } } : item);
+      } else {
+        editor.addLayer(adjustment('自动色阶', mask, { ...neutralTone, ...levels }), '自动色阶');
+      }
+    });
+  }
+
+  function moveLayer(direction: number) {
+    editor.edit(direction > 0 ? '上移图层' : '下移图层', current => {
+      const index = current.layers.findIndex(item => item.id === layer?.id);
+      const next = index + direction;
+      if (index < 0 || next < 0 || next >= current.layers.length) return current;
+      const layers = [...current.layers];
+      [layers[index], layers[next]] = [layers[next], layers[index]];
+      return { ...current, layers };
+    });
+  }
+
+  function duplicate() {
+    if (!layer) return;
+    const copy = { ...layer, id: newId(), name: layer.name.slice(0, 200) + ' 副本', locked: false };
+    editor.addLayer(copy.kind === 'raster' ? { ...copy, surface: copy.surface.duplicate() } : copy, '复制图层');
+  }
+
+  function remove() {
+    if (!layer || layer.locked) return;
+    editor.edit('删除图层', current => ({ ...current, layers: current.layers.filter(item => item.id !== layer.id) }));
+  }
+
+  function applyCrop() {
+    if (!selection) return;
+    const frame = intersection(doc.frame, selection);
+    if (!frame) return;
+    editor.edit('裁切画布', current => ({ ...current, frame }));
+    setSelection(null);
+    setTool('move');
+    requestZoom('fit');
+  }
+
+  function rotate() {
+    editor.edit('旋转画布 90°', current => rotateDocument(current, 1));
+    setSelection(null);
+    requestZoom('fit');
+  }
+
+  function openProposal() {
+    run(async () => {
+      const file = await chooseFile('proposal');
+      if (file) {
+        editor.commitPreview();
+        const current = editor.getSnapshot();
+        receiveProposal(await readProposal(file, current.doc, selection), current.version);
+      }
+    });
+  }
+
+  function acceptProposal() {
+    if (!pending) return;
+    const layers = pending.proposal.layers.filter(item => pending.kept.includes(item.id));
+    if (!layers.length) return;
+    const editable = layer?.kind === 'raster' && layer.visible && !layer.locked ? layer
+      : [...doc.layers, ...layers].reverse().find(item => item.kind === 'raster' && item.visible && !item.locked);
+    editor.edit('采用协作提案', current => ({ ...current, layers: [...current.layers, ...layers] }), editable?.id ?? layers.at(-1)?.id);
+    const receipt = '已保留 ' + layers.map(item => item.name).join('、');
+    codex.markReview(pending.turnId, receipt);
+    setReview(null);
+    setMessage(receipt);
+  }
+
+  function discardProposal() {
+    codex.markReview(review?.turnId, '已取消预览');
+    setReview(null);
+  }
+
+  function toggleLayer(id: string) {
+    setReview(current => current && {
+      ...current,
+      kept: current.kept.includes(id) ? current.kept.filter(item => item !== id) : [...current.kept, id],
+    });
+  }
+
+  function submitMessage(message: string) {
+    if (task.current || gesture) return;
+    editor.commitPreview();
+    void codex.send(message, editor.getSnapshot(), selection, brush);
+  }
+
+  useEffect(() => {
+    if (review && !pending) {
+      codex.markReview(review.turnId, '画布范围已更新，预览已结束');
+      setReview(null);
+    }
+    if (selection) {
+      const next = intersection(doc.frame, selection);
+      if (!next || next.x !== selection.x || next.y !== selection.y || next.width !== selection.width || next.height !== selection.height) setSelection(next);
+    }
+  }, [doc.frame, pending, review, selection]);
+
+  useEffect(() => {
+    function keydown(event: KeyboardEvent) {
+      if (textInput(event.target) || newDialog || busy || gesture) return;
+      const key = event.key.toLowerCase();
+      const command = event.metaKey || event.ctrlKey;
+      if (command) {
+        if (key === 'z') {
+          event.preventDefault();
+          if (event.shiftKey) editor.redo();
+          else editor.undo();
+        } else if (key === 'o') {
+          event.preventDefault();
+          open();
+        } else if (key === 's') {
+          event.preventDefault();
+          save();
+        } else if (key === 'n') {
+          event.preventDefault();
+          beginNew();
+        } else if (key === 'a') {
+          event.preventDefault();
+          setTool('select');
+          setSelection(doc.frame);
+        } else if (key === 'd') {
+          event.preventDefault();
+          setSelection(null);
+        } else if (key === '0' || key === '1' || key === '=' || key === '-') {
+          event.preventDefault();
+          requestZoom(key === '0' ? 'fit' : key === '1' ? 'actual' : key === '=' ? 'in' : 'out');
+        }
+        return;
+      }
+      if (key === 'escape') {
+        if (exportMenu.current?.open) exportMenu.current.open = false;
+        else if (review) discardProposal();
+        else setSelection(null);
+      } else if (key === 'enter' && tool === 'crop') {
+        applyCrop();
+      } else {
+        const shortcut = tools.find(item => item.key.toLowerCase() === key);
+        if (shortcut) {
+          setTool(shortcut.id);
+        }
+        if (key === '[' || key === ']') setBrush(previous => ({ ...previous, size: Math.min(256, Math.max(1, previous.size + (key === '[' ? -2 : 2))) }));
+      }
+    }
+    window.addEventListener('keydown', keydown);
+    return () => window.removeEventListener('keydown', keydown);
+  });
+
+  const disabled = busy || gesture;
+  const activeTool = tools.find(item => item.id === tool)!;
+
+  return <div className={'app-shell' + (native ? ' native' : '')}>
+    <header className="titlebar" data-tauri-drag-region>
+      <div className="brand" data-tauri-drag-region><span className="brand-icon"><BrushIcon size={15} strokeWidth={2} /></span><strong>Paint</strong></div>
+      <div className="document-title" data-tauri-drag-region title={doc.name}>
+        <span>{doc.name}</span>{snapshot.dirty && <i aria-label="有未保存更改" />}
+      </div>
+      <div className="header-actions">
+        <IconButton icon={Undo2} label={snapshot.undoLabel ? '撤销 ' + snapshot.undoLabel : '撤销'} onClick={() => editor.undo()} disabled={disabled || !snapshot.undoLabel} />
+        <IconButton icon={Redo2} label={snapshot.redoLabel ? '重做 ' + snapshot.redoLabel : '重做'} onClick={() => editor.redo()} disabled={disabled || !snapshot.redoLabel} />
+        <span className="divider" />
+        <IconButton icon={FilePlus2} label="新建画布" disabled={disabled} onClick={beginNew} />
+        <IconButton icon={FolderOpen} label="打开图片或项目" disabled={disabled} onClick={open} />
+        <IconButton icon={Save} label="保存项目" disabled={disabled} onClick={save} />
+        <span className="divider" />
+        <IconButton icon={theme === 'light' ? Moon : Sun} label={theme === 'light' ? '切换深色外观' : '切换浅色外观'}
+          onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')} />
+        <details className="export-menu" ref={exportMenu}>
+          <summary className="button primary" aria-disabled={disabled} onClick={event => { if (disabled) event.preventDefault(); }}>
+            <Download size={15} />导出<ChevronDown size={12} />
+          </summary>
+          <div className="popup-menu">
+            <button disabled={disabled} onClick={() => exportFile('image/png')}>PNG 图片</button>
+            <button disabled={disabled} onClick={() => exportFile('image/jpeg')}>JPEG 图片</button>
+          </div>
+        </details>
+      </div>
+    </header>
+    <main className={'workspace' + (tab === 'collaboration' ? ' with-codex' : '')}>
+      <nav className="tool-rail" aria-label="绘图工具">
+        {tools.map((item, index) => <div key={item.id} className={'rail-slot' + (index === 3 || index === 6 ? ' rail-break' : '')}>
+          <IconButton icon={item.icon} label={item.label + ' (' + item.key + ')'} pressed={tool === item.id} disabled={disabled}
+            onClick={() => { setTool(item.id); setMessage(''); }} />
+        </div>)}
+      </nav>
+      <div className="canvas-column">
+        <div className="tool-options" aria-label="工具选项">
+          <div className="tool-options-main">
+            <span className="tool-title"><activeTool.icon size={16} strokeWidth={1.75} />{activeTool.label}</span>
+            <span className="divider" />
+            {tool === 'brush' || tool === 'erase' ? <>
+              {tool === 'brush' && <input type="color" aria-label="前景色" value={brush.color} disabled={disabled}
+                onChange={event => setBrush({ ...brush, color: event.currentTarget.value })} />}
+              <label className="size-input">直径<input type="number" value={brush.size} min={1} max={256} disabled={disabled}
+                onChange={event => setBrush({ ...brush, size: Math.min(256, Math.max(1, event.currentTarget.valueAsNumber || 1)) })} />px</label>
+            </> : tool === 'crop' ? <Action icon={Check} primary onClick={applyCrop} disabled={disabled || !selection}>应用裁切</Action>
+              : tool === 'select' ? <button className="text-button" disabled={!selection || disabled} onClick={() => setSelection(null)}>取消选区</button> : null}
+          </div>
+          <IconButton icon={RotateCw} label="旋转画布 90°" onClick={rotate} disabled={disabled} />
+        </div>
+        <CanvasStage doc={display} revision={snapshot.version} selected={layer?.kind === 'raster' ? layer : undefined} editor={editor} tool={tool} brush={brush}
+          selection={selection} setSelection={setSelection} onZoom={setZoom} zoomRequest={zoomRequest} busy={busy}
+          onGesture={setGesture} onMessage={setMessage} onColor={color => { setBrush(previous => ({ ...previous, color })); setTool('brush'); }}
+          onDrop={file => run(async () => { if (await permitReplacement()) await openDocument(file); })} />
+      </div>
+      <Inspector snapshot={snapshot} editor={editor} layer={layer} selection={selection} tool={tool} brush={brush} setBrush={setBrush}
+        preset={preset} onPreset={value => { setPreset(value); setBrush(brushPreset(brush, value)); }}
+        addRaster={addRaster} addAdjustment={addAdjustment} placeImage={placeImage} autoLevels={autoLevels}
+        duplicate={duplicate} remove={remove} moveLayer={moveLayer} busy={disabled}
+        tab={tab} setTab={setTab} collaboration={<CodexDock key={codex.conversationId} codex={codex} selection={selection} busy={disabled}
+          submitMessage={submitMessage} review={pending} changedSinceSubmission={Boolean(pending && pending.version !== snapshot.version)}
+          toggleLayer={toggleLayer} readProposal={openProposal} acceptProposal={acceptProposal} discardProposal={discardProposal} />} />
+    </main>
+    <footer className="statusbar">
+      <div className="status-left">
+        <span className="image-size">{doc.frame.width} × {doc.frame.height} px</span><span className="divider" />
+        <span role="status" className="status-message">{busy ? '正在处理…' : pending ? '协作提案预览 · ' + pending.kept.length + ' 层' : message || (snapshot.dirty ? '有未保存的更改' : '就绪')}</span>
+      </div>
+      <div className="zoom-actions">
+        <IconButton icon={Minus} label="缩小" onClick={() => requestZoom('out')} />
+        <button className="text-button zoom-value" title="实际像素" onClick={() => requestZoom('actual')}>{zoom}%</button>
+        <IconButton icon={Plus} label="放大" onClick={() => requestZoom('in')} />
+        <span className="divider" />
+        <button className="text-button fit-button" onClick={() => requestZoom('fit')}><Maximize size={13} />适应</button>
+      </div>
+    </footer>
+    {newDialog && <NewDocument close={() => setNewDialog(false)} create={(name, width, height) => replace(blankDocument(name, width, height), false)} />}
+  </div>;
+}

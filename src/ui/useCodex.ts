@@ -1,0 +1,156 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { type Brush } from '../editor/brush';
+import { askCodex, codexModels, codexProgress, codexSnapshot, desktopCodex, forgetCodex, stopCodex, type CodexModel, type CodexTurn } from '../editor/codex';
+import { newId, type PaintDocument } from '../editor/document';
+import { intersection, type Rect } from '../editor/geometry';
+import { appliesTo, buildProposal, type Proposal } from '../editor/proposal';
+import { type EditorSnapshot } from '../editor/store';
+
+type Connection = 'idle' | 'checking' | 'ready' | 'unavailable';
+interface Active { id: string; conversation: string; sent: boolean; stopped: boolean }
+type ReceiveProposal = (proposal: Proposal, version: number, turnId: string) => void;
+
+function reason(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveProposal) {
+  const [connection, setConnection] = useState<Connection>(desktopCodex ? 'idle' : 'unavailable');
+  const [connectionError, setConnectionError] = useState('');
+  const [models, setModels] = useState<CodexModel[]>([]);
+  const [model, setModel] = useState('');
+  const [turns, setTurns] = useState<CodexTurn[]>([]);
+  const [draft, setDraft] = useState('');
+  const [phase, setPhase] = useState('');
+  const [conversationId, setConversationId] = useState(newId);
+  const documentId = useRef(doc.id);
+  const conversation = useRef(conversationId);
+  const active = useRef<Active | null>(null);
+  const latest = useRef({ doc, receive });
+  latest.current = { doc, receive };
+
+  const connect = useCallback(async () => {
+    if (!desktopCodex) return;
+    setConnection('checking');
+    setConnectionError('');
+    try {
+      const available = await codexModels();
+      const preferred = available.find(candidate => candidate.isDefault) ?? available[0];
+      if (!preferred) throw new Error('当前 Codex 账号没有可用的图片模型。');
+      setModels(available);
+      setModel(current => available.some(candidate => candidate.model === current) ? current : preferred.model);
+      setConnection('ready');
+    } catch (error) {
+      setConnectionError(reason(error));
+      setConnection('unavailable');
+    }
+  }, []);
+
+  useEffect(() => {
+    if (enabled && connection === 'idle') void connect();
+  }, [connect, connection, enabled]);
+
+  useEffect(() => {
+    if (!desktopCodex) return;
+    const unsubscribe = codexProgress(progress => {
+      if (active.current?.id !== progress.requestId || active.current.stopped) return;
+      setPhase(progress.phase === 'connecting' ? '正在连接本机 Codex…' : 'Codex 正在查看画布…');
+    });
+    return () => { void unsubscribe.then(remove => remove()).catch(() => undefined); };
+  }, []);
+
+  const reset = useCallback(() => {
+    const current = active.current;
+    const previousConversation = conversation.current;
+    if (current?.sent) void stopCodex(current.id).catch(() => undefined);
+    active.current = null;
+    const next = newId();
+    conversation.current = next;
+    setConversationId(next);
+    setTurns([]);
+    setDraft('');
+    setPhase('');
+    if (desktopCodex) void forgetCodex(previousConversation).catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (documentId.current === doc.id) return;
+    documentId.current = doc.id;
+    reset();
+  }, [doc.id, reset]);
+
+  useEffect(() => () => {
+    const current = active.current;
+    active.current = null;
+    if (current?.sent) void stopCodex(current.id).catch(() => undefined);
+    if (desktopCodex) void forgetCodex(conversation.current).catch(() => undefined);
+  }, []);
+
+  async function send(text: string, snapshot: EditorSnapshot, selection: Rect | null, brush: Brush) {
+    const message = text.trim();
+    if (!desktopCodex || connection !== 'ready' || !message || !model || active.current ||
+        snapshot.doc.id !== documentId.current) return;
+    const current: Active = { id: newId(), conversation: conversation.current, sent: false, stopped: false };
+    const scope = selection ? intersection(snapshot.doc.frame, selection) : null;
+    const history = turns.filter(turn => turn.reply).slice(-8).map(turn => ({
+      user: turn.user.slice(0, 900), reply: turn.reply?.slice(0, 900), scope: turn.scope, review: turn.review,
+    }));
+    active.current = current;
+    setTurns(previous => [...previous.slice(-79), {
+      id: current.id, user: message, scope: scope ? '选区 · ' + scope.width + ' × ' + scope.height + ' px' : '整个画布',
+    }]);
+    setPhase('正在准备画布快照…');
+    const update = (patch: Partial<CodexTurn>) => setTurns(previous => previous.map(turn => turn.id === current.id ? { ...turn, ...patch } : turn));
+
+    try {
+      const previousReview = history.filter(turn => turn.review).at(-1)?.review ?? null;
+      const captured = await codexSnapshot(snapshot.doc, scope, brush, previousReview);
+      if (active.current !== current) return;
+      if (current.stopped) { update({ error: '已停止。' }); return; }
+      current.sent = true;
+      setPhase('正在发送给 Codex…');
+      const response = await askCodex({
+        ...captured, requestId: current.id, conversationId: current.conversation, model, message, history,
+      });
+      if (active.current !== current) return;
+      if (current.stopped) { update({ error: '已停止。' }); return; }
+      if (typeof response.reply !== 'string') throw new Error('Codex 返回了无效回复。');
+      update({ reply: response.reply });
+      if (response.proposal !== null) {
+        try {
+          const layout = { documentId: snapshot.doc.id, frame: snapshot.doc.frame };
+          if (!appliesTo(layout, latest.current.doc)) {
+            update({ error: '画布范围已经更新。请基于当前画布再发一条消息。' });
+          } else {
+            const proposal = buildProposal(response.proposal, snapshot.doc, scope);
+            latest.current.receive(proposal, snapshot.version, current.id);
+            update({ review: '提案待选' });
+          }
+        } catch (error) {
+          update({ error: '无法预览提案。' + reason(error) });
+        }
+      }
+    } catch (error) {
+      if (active.current === current) update({ error: current.stopped ? '已停止。' : reason(error) });
+    } finally {
+      if (active.current === current) {
+        active.current = null;
+        setPhase('');
+      }
+    }
+  }
+
+  function stop() {
+    const current = active.current;
+    if (!current || current.stopped) return;
+    current.stopped = true;
+    setPhase('正在停止…');
+    if (current.sent) void stopCodex(current.id).catch(() => undefined);
+  }
+
+  function markReview(id: string | undefined, review: string) {
+    if (id) setTurns(previous => previous.map(turn => turn.id === id ? { ...turn, review } : turn));
+  }
+
+  return { connection, connectionError, connect, models, model, setModel, turns, draft, setDraft, phase, send, stop, reset, conversationId, markReview };
+}

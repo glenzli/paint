@@ -1,0 +1,330 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
+import { BrushStroke, type Brush } from '../editor/brush';
+import { type PaintDocument, type RasterLayer } from '../editor/document';
+import { clamp, intersection, pixelRect, type Point, type Rect } from '../editor/geometry';
+import { CanvasRenderer } from '../editor/renderer';
+import { type EditorStore } from '../editor/store';
+import { textInput, type Tool } from './tools';
+
+type Gesture =
+  | { kind: 'brush'; pointer: number; stroke: BrushStroke }
+  | { kind: 'move'; pointer: number; start: Point; layer: RasterLayer }
+  | { kind: 'pan'; pointer: number; start: Point; pan: Point }
+  | { kind: 'rect'; pointer: number; start: Point; previous: Rect | null };
+
+export interface ZoomRequest { id: number; kind: 'fit' | 'actual' | 'in' | 'out' }
+
+interface Props {
+  doc: PaintDocument;
+  revision: number;
+  selected: RasterLayer | undefined;
+  editor: EditorStore;
+  tool: Tool;
+  brush: Brush;
+  selection: Rect | null;
+  setSelection: (selection: Rect | null) => void;
+  onZoom: (percent: number) => void;
+  zoomRequest: ZoomRequest;
+  busy: boolean;
+  onGesture: (active: boolean) => void;
+  onColor: (color: string) => void;
+  onMessage: (message: string) => void;
+  onDrop: (file: File) => void;
+}
+
+export function CanvasStage({ doc, revision, selected, editor, tool, brush, selection, setSelection, onZoom, zoomRequest,
+  busy, onGesture, onColor, onMessage, onDrop }: Props) {
+  const stage = useRef<HTMLDivElement>(null);
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const cursor = useRef<HTMLDivElement>(null);
+  const renderer = useRef<CanvasRenderer | null>(null);
+  const gesture = useRef<Gesture | null>(null);
+  const queued = useRef(0);
+  const lastRequest = useRef(-1);
+  const space = useRef(false);
+  const [grabKey, setGrabKey] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [size, setSize] = useState({ width: 1, height: 1 });
+  const [camera, setCamera] = useState<{ scale: number | null; pan: Point }>({ scale: null, pan: { x: 0, y: 0 } });
+  const scale = camera.scale ?? clamp(Math.min((size.width - 82) / doc.frame.width, (size.height - 72) / doc.frame.height), .015, 2);
+  const view = {
+    x: doc.frame.x + doc.frame.width / 2 - (size.width / 2 + camera.pan.x) / scale,
+    y: doc.frame.y + doc.frame.height / 2 - (size.height / 2 + camera.pan.y) / scale,
+    width: size.width / scale,
+    height: size.height / scale,
+  };
+  const scene = useRef({ doc, view, size, onMessage });
+  scene.current = { doc, view, size, onMessage };
+
+  const render = useCallback(() => {
+    const engine = renderer.current;
+    if (!engine) return;
+    const sceneState = scene.current;
+    const { width, height } = sceneState.size;
+    const ratio = Math.min(window.devicePixelRatio || 1, engine.maxTextureSize / Math.max(width, height));
+    try {
+      engine.render(sceneState.doc, sceneState.view, Math.max(1, Math.round(width * ratio)), Math.max(1, Math.round(height * ratio)));
+    } catch (error) {
+      sceneState.onMessage(String(error instanceof Error ? error.message : error));
+    }
+  }, []);
+
+  const schedule = useCallback(() => {
+    if (!queued.current) queued.current = requestAnimationFrame(() => {
+      queued.current = 0;
+      render();
+    });
+  }, [render]);
+
+  useLayoutEffect(() => {
+    const element = canvas.current!;
+    function ready() {
+      renderer.current?.dispose();
+      renderer.current = null;
+      try {
+        renderer.current = new CanvasRenderer(element);
+        schedule();
+      } catch (error) {
+        scene.current.onMessage(error instanceof Error ? error.message : String(error));
+      }
+    }
+    function lost(event: Event) {
+      event.preventDefault();
+      renderer.current = null;
+      scene.current.onMessage('画布图形上下文暂时中断。');
+    }
+    ready();
+    element.addEventListener('webglcontextlost', lost);
+    element.addEventListener('webglcontextrestored', ready);
+    window.addEventListener('focus', schedule);
+    document.addEventListener('visibilitychange', schedule);
+    const observer = new ResizeObserver(entries => {
+      const rect = entries[0].contentRect;
+      setSize({ width: Math.max(1, rect.width), height: Math.max(1, rect.height) });
+    });
+    observer.observe(stage.current!);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(queued.current);
+      queued.current = 0;
+      element.removeEventListener('webglcontextlost', lost);
+      element.removeEventListener('webglcontextrestored', ready);
+      window.removeEventListener('focus', schedule);
+      document.removeEventListener('visibilitychange', schedule);
+      renderer.current?.dispose();
+      renderer.current = null;
+    };
+  }, [schedule]);
+
+  useLayoutEffect(schedule, [schedule, doc, revision, view.x, view.y, view.width, view.height]);
+  useEffect(() => {
+    setCamera({ scale: null, pan: { x: 0, y: 0 } });
+  }, [doc.id]);
+  useEffect(() => { onZoom(Math.max(1, Math.round(scale * 100))); }, [onZoom, scale]);
+
+  const zoomAt = useCallback((nextScale: number, point: Point) => {
+    const next = clamp(nextScale, .015, 8);
+    const world = { x: view.x + point.x / scale, y: view.y + point.y / scale };
+    setCamera({
+      scale: next,
+      pan: {
+        x: point.x - size.width / 2 - (world.x - doc.frame.x - doc.frame.width / 2) * next,
+        y: point.y - size.height / 2 - (world.y - doc.frame.y - doc.frame.height / 2) * next,
+      },
+    });
+  }, [doc.frame, scale, size, view.x, view.y]);
+
+  useEffect(() => {
+    if (zoomRequest.id === lastRequest.current) return;
+    lastRequest.current = zoomRequest.id;
+    if (zoomRequest.kind === 'fit') {
+      setCamera({ scale: null, pan: { x: 0, y: 0 } });
+    } else {
+      const next = zoomRequest.kind === 'actual' ? 1 : scale * (zoomRequest.kind === 'in' ? 1.25 : 0.8);
+      zoomAt(next, { x: size.width / 2, y: size.height / 2 });
+    }
+  }, [scale, size, zoomAt, zoomRequest]);
+
+  useEffect(() => {
+    const element = stage.current!;
+    function wheel(event: WheelEvent) {
+      event.preventDefault();
+      if (gesture.current) return;
+      if (event.shiftKey) {
+        const dx = event.deltaX || event.deltaY;
+        setCamera(previous => ({ scale, pan: { x: previous.pan.x - dx, y: previous.pan.y } }));
+        return;
+      }
+      const box = element.getBoundingClientRect();
+      const factor = Math.exp(-clamp(event.deltaY, -140, 140) * .003);
+      zoomAt(scale * factor, { x: event.clientX - box.left, y: event.clientY - box.top });
+    }
+    element.addEventListener('wheel', wheel, { passive: false });
+    return () => element.removeEventListener('wheel', wheel);
+  }, [scale, zoomAt]);
+
+  useEffect(() => {
+    function down(event: KeyboardEvent) {
+      if (event.code !== 'Space' || textInput(event.target) || event.target instanceof HTMLButtonElement) return;
+      event.preventDefault();
+      space.current = true;
+      setGrabKey(true);
+    }
+    function up(event?: KeyboardEvent) {
+      if (event && event.code !== 'Space') return;
+      space.current = false;
+      setGrabKey(false);
+    }
+    const blur = () => up();
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    window.addEventListener('blur', blur);
+    return () => {
+      window.removeEventListener('keydown', down);
+      window.removeEventListener('keyup', up);
+      window.removeEventListener('blur', blur);
+    };
+  }, []);
+
+  function screenPoint(event: { clientX: number; clientY: number }) {
+    const rect = stage.current!.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  }
+
+  function worldPoint(event: { clientX: number; clientY: number }) {
+    const point = screenPoint(event);
+    return { x: view.x + point.x / scale, y: view.y + point.y / scale };
+  }
+
+  function setCursor(event: PointerEvent<HTMLDivElement>) {
+    const element = cursor.current!;
+    const point = screenPoint(event);
+    const enabled = !grabKey && (tool === 'brush' || tool === 'erase') && event.pointerType !== 'touch';
+    element.hidden = !enabled;
+    if (!enabled) return;
+    const diameter = Math.max(3, brush.size * scale);
+    element.style.width = diameter + 'px';
+    element.style.height = diameter + 'px';
+    element.style.transform = 'translate(' + (point.x - diameter / 2) + 'px,' + (point.y - diameter / 2) + 'px)';
+  }
+
+  function strokePoint(event: globalThis.PointerEvent) {
+    return { ...worldPoint(event), pressure: event.pointerType === 'pen' && event.pressure > 0 ? event.pressure : 1 };
+  }
+
+  function pointerDown(event: PointerEvent<HTMLDivElement>) {
+    if (busy || gesture.current || (event.button !== 0 && event.button !== 1)) return;
+    const point = worldPoint(event);
+    const pointer = event.pointerId;
+    event.preventDefault();
+    if (tool === 'hand' || space.current || event.button === 1) {
+      gesture.current = { kind: 'pan', pointer, start: screenPoint(event), pan: camera.pan };
+    } else if (tool === 'select' || tool === 'crop') {
+      gesture.current = { kind: 'rect', pointer, start: point, previous: selection };
+      setSelection(null);
+    } else if (tool === 'sample') {
+      const engine = renderer.current;
+      if (engine) {
+        render();
+        const screen = screenPoint(event);
+        const pixel = engine.sample(Math.floor(screen.x * engine.canvas.width / size.width), Math.floor(screen.y * engine.canvas.height / size.height));
+        if (pixel[3]) {
+          const rgb = Array.from(pixel.slice(0, 3)).map(channel => Math.min(255, Math.round(channel * 255 / pixel[3])).toString(16).padStart(2, '0'));
+          onColor('#' + rgb.join(''));
+        }
+      }
+      return;
+    } else {
+      if (!selected || selected.locked || !selected.visible) {
+        onMessage('请选择一个可见、未锁定的像素图层。');
+        return;
+      }
+      if (tool === 'move') {
+        gesture.current = { kind: 'move', pointer, start: point, layer: selected };
+      } else {
+        const clip = selection ? intersection(doc.frame, selection) : doc.frame;
+        if (!clip) return;
+        const stroke = new BrushStroke(selected, brush, clip, tool === 'erase');
+        gesture.current = { kind: 'brush', pointer, stroke };
+        stroke.add(strokePoint(event.nativeEvent));
+        schedule();
+      }
+    }
+    setDragging(true);
+    onGesture(true);
+    event.currentTarget.setPointerCapture(pointer);
+  }
+
+  function pointerMove(event: PointerEvent<HTMLDivElement>) {
+    setCursor(event);
+    const active = gesture.current;
+    if (!active || active.pointer !== event.pointerId) return;
+    if (active.kind === 'brush') {
+      const coalesced = event.nativeEvent.getCoalescedEvents?.() ?? [];
+      (coalesced.length ? coalesced : [event.nativeEvent]).forEach(sample => active.stroke.add(strokePoint(sample)));
+      schedule();
+    } else if (active.kind === 'rect') {
+      setSelection(intersection(doc.frame, pixelRect(active.start, worldPoint(event))));
+    } else if (active.kind === 'pan') {
+      const point = screenPoint(event);
+      setCamera({ scale: camera.scale, pan: { x: active.pan.x + point.x - active.start.x, y: active.pan.y + point.y - active.start.y } });
+    } else {
+      const point = worldPoint(event);
+      const old = active.layer.placement;
+      const x = old.x + Math.round(point.x - active.start.x);
+      const y = old.y + Math.round(point.y - active.start.y);
+      editor.previewLayer(active.layer.id, '移动图层', layer => layer.kind === 'raster' &&
+        (x !== layer.placement.x || y !== layer.placement.y) ? { ...layer, placement: { ...old, x, y } } : layer);
+    }
+  }
+
+  function end(event: PointerEvent<HTMLDivElement>, cancel = false) {
+    const active = gesture.current;
+    if (!active || active.pointer !== event.pointerId) return;
+    gesture.current = null;
+    setDragging(false);
+    onGesture(false);
+    if (active.kind === 'brush') {
+      if (cancel) {
+        active.stroke.cancel();
+        schedule();
+      } else {
+        active.stroke.add(strokePoint(event.nativeEvent));
+        const change = active.stroke.finish();
+        if (change) editor.commitPixels(tool === 'erase' ? '橡皮擦' : '画笔笔画', change);
+        schedule();
+      }
+    } else if (active.kind === 'move') {
+      if (cancel) editor.cancelPreview();
+      else editor.commitPreview();
+    } else if (active.kind === 'rect') {
+      if (cancel) {
+        setSelection(active.previous);
+      } else {
+        const point = worldPoint(event);
+        setSelection(Math.hypot(point.x - active.start.x, point.y - active.start.y) * scale >= 3
+          ? intersection(doc.frame, pixelRect(active.start, point)) : null);
+      }
+    }
+  }
+
+  function displayRect(rect: Rect) {
+    return { left: (rect.x - view.x) * scale, top: (rect.y - view.y) * scale, width: rect.width * scale, height: rect.height * scale };
+  }
+
+  return <div ref={stage} className={'canvas-stage tool-' + (grabKey ? 'hand' : tool) + (dragging ? ' dragging' : '')}
+    onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={event => end(event)}
+    onPointerCancel={event => end(event, true)} onLostPointerCapture={event => end(event, true)}
+    onPointerLeave={() => { if (cursor.current) cursor.current.hidden = true; }}
+    onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
+    onDrop={event => {
+      event.preventDefault();
+      const file = event.dataTransfer.files[0];
+      if (!busy && file) onDrop(file);
+    }}>
+    <div className="paper-backing checker" style={displayRect(doc.frame)} />
+    <canvas ref={canvas} className="render-surface" aria-label="图像画布" />
+    {selection && <div className={'marquee' + (tool === 'crop' ? ' crop-area' : '')} style={displayRect(selection)} />}
+    <div ref={cursor} className="brush-cursor" hidden />
+  </div>;
+}

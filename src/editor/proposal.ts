@@ -1,0 +1,91 @@
+import { BrushStroke, defaultBrush } from './brush';
+import { adjustment, neutralTone, pixels, type Layer, type PaintDocument } from './document';
+import { intersection, pixelRect, type Rect } from './geometry';
+import { dictionary, numberIn, parseTone } from './project';
+
+interface ProposalBinding {
+  documentId: string;
+  frame: Rect;
+}
+
+export interface Proposal extends ProposalBinding {
+  name: string;
+  layers: Layer[];
+}
+
+export async function readProposal(file: File, doc: PaintDocument, selection: Rect | null): Promise<Proposal> {
+  if (file.size > 128 * 1024) throw new Error('提案文件超过 128 KB。');
+  return buildProposal(JSON.parse(await file.text()), doc, selection);
+}
+
+function actionName(value: unknown, fallback: string) {
+  return typeof value === 'string' && value.trim() ? value.trim().slice(0, 80) : fallback;
+}
+
+function adjustmentMask(region: unknown, clip: Rect): Rect {
+  const data = dictionary(region);
+  const x = numberIn(data.x, 0, 1);
+  const y = numberIn(data.y, 0, 1);
+  const width = numberIn(data.width, Number.EPSILON, 1);
+  const height = numberIn(data.height, Number.EPSILON, 1);
+  if (x + width > 1.00001 || y + height > 1.00001) throw new Error('调整区域超出了选区。');
+  const mask = intersection(clip, pixelRect({ x: clip.x + x * clip.width, y: clip.y + y * clip.height },
+    { x: clip.x + (x + width) * clip.width, y: clip.y + (y + height) * clip.height }));
+  if (!mask) throw new Error('调整区域为空。');
+  return mask;
+}
+
+export function buildProposal(input: unknown, doc: PaintDocument, selection: Rect | null): Proposal {
+  const data = dictionary(input);
+  if (data.version !== 1 || !Array.isArray(data.actions) || !data.actions.length || data.actions.length > 32) {
+    throw new Error('提案需要 1 至 32 条有效操作。');
+  }
+  const name = actionName(data.name, '协作提案');
+  const { frame } = doc;
+  const clip = selection ? intersection(frame, selection) : frame;
+  if (!clip) throw new Error('协作选区与画布不相交。');
+  const layers: Layer[] = [];
+  let totalStamps = 0;
+  for (const entry of data.actions) {
+    const action = dictionary(entry);
+    if (action.kind === 'adjustment') {
+      const tone = parseTone({ ...neutralTone, ...dictionary(action.tone) });
+      const mask = action.region == null ? (selection ? clip : null) : adjustmentMask(action.region, clip);
+      const requestedFeather = numberIn(action.feather ?? 0, 0, 500);
+      const feather = mask ? Math.min(requestedFeather, Math.floor(Math.min(mask.width, mask.height) / 2)) : 0;
+      layers.push({ ...adjustment(actionName(action.name, '色调调整 ' + (layers.length + 1)), mask, tone), feather });
+      continue;
+    }
+    if (action.kind !== 'stroke' || !Array.isArray(action.points) || !action.points.length || action.points.length > 256) {
+      throw new Error('提案的笔画坐标无效。');
+    }
+    const color = typeof action.color === 'string' && /^#[0-9a-f]{6}$/i.test(action.color) ? action.color : defaultBrush.color;
+    const size = numberIn(action.size ?? defaultBrush.size, 1, 128);
+    const points = action.points.map(input => {
+      if (!Array.isArray(input) || input.length < 2 || input.length > 3) throw new Error('笔画坐标格式无效。');
+      return {
+        x: clip.x + numberIn(input[0], 0, 1) * clip.width,
+        y: clip.y + numberIn(input[1], 0, 1) * clip.height,
+        pressure: numberIn(input[2] ?? 1, 0, 1),
+      };
+    });
+    const length = points.slice(1).reduce((sum, point, index) =>
+      sum + Math.hypot(point.x - points[index].x, point.y - points[index].y), 0);
+    totalStamps += 1 + Math.ceil(length / Math.max(.65, size * .13));
+    if (totalStamps > 24_000) throw new Error('提案中的笔画跨度过大。');
+    const drawing = pixels(actionName(action.name, '笔画 ' + (layers.length + 1)), frame);
+    const stroke = new BrushStroke(drawing, {
+      ...defaultBrush, color, size, hardness: numberIn(action.hardness ?? .8, 0, 1),
+      opacity: numberIn(action.opacity ?? 1, 0, 1),
+    }, clip);
+    points.forEach(point => stroke.add(point));
+    layers.push(drawing);
+  }
+  return { name, documentId: doc.id, frame, layers };
+}
+
+export function appliesTo<T extends ProposalBinding>(proposal: T | null, doc: PaintDocument): proposal is T {
+  if (!proposal || proposal.documentId !== doc.id) return false;
+  const { frame } = proposal;
+  return frame.x === doc.frame.x && frame.y === doc.frame.y && frame.width === doc.frame.width && frame.height === doc.frame.height;
+}
