@@ -40,6 +40,7 @@ pub struct ChatRequest {
     request_id: String,
     conversation_id: String,
     model: String,
+    effort: Option<String>,
     message: String,
     context: Value,
     history: Value,
@@ -53,10 +54,20 @@ pub struct Model {
     model: String,
     display_name: String,
     is_default: bool,
+    #[serde(default)]
+    default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    supported_reasoning_efforts: Vec<ModelEffort>,
     #[serde(default, skip_serializing)]
     hidden: bool,
     #[serde(default, skip_serializing)]
     input_modalities: Option<Vec<String>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelEffort {
+    reasoning_effort: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -135,7 +146,7 @@ impl Conversation {
             .request(
                 "turn/start",
                 json!({
-                    "threadId":self.thread, "input":input, "outputSchema":contract::output_schema()
+                    "threadId":self.thread, "input":input, "effort":request.effort, "outputSchema":contract::output_schema()
                 }),
             )
             .await?;
@@ -266,6 +277,11 @@ pub async fn codex_chat(
         || request.conversation_id.len() > 100
         || request.model.trim().is_empty()
         || request.model.len() > 200
+        || request.effort.as_deref().is_some_and(|value| {
+            value.is_empty()
+                || value.len() > 32
+                || !value.bytes().all(|c| c.is_ascii_lowercase() || c == b'-')
+        })
         || request.message.trim().is_empty()
         || request.message.len() > 32_000
         || request.context.to_string().len() > 32_000

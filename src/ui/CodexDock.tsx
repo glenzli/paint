@@ -1,9 +1,10 @@
-import { useEffect, useRef, type FormEvent } from 'react';
-import { ArrowUp, Brush, FileJson2, MessageCircle, Plus, RefreshCw, Scan, SlidersHorizontal, Square, SquareDashed } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { ArrowUp, Brush, Check, ChevronDown, ChevronLeft, ChevronRight, FileJson2, MessageCircle, Plus, RefreshCw, RotateCcw, Scan, SlidersHorizontal, Square, SquareDashed } from 'lucide-react';
 import { desktopCodex } from '../editor/codex';
 import { type Rect } from '../editor/geometry';
 import { type Proposal } from '../editor/proposal';
 import { Action, IconButton } from './Controls';
+import { PanelPopover } from './PanelPopover';
 import { type useCodex } from './useCodex';
 
 export interface ProposalReview {
@@ -24,6 +25,64 @@ interface Props {
   readProposal: () => void;
   acceptProposal: () => void;
   discardProposal: () => void;
+}
+
+const effortNames: Record<string, string> = {
+  none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh', max: 'Max', ultra: 'Ultra',
+};
+
+function effortLabel(value: string | undefined) {
+  return value ? effortNames[value] ?? value : '默认';
+}
+
+function CodexModelOptions({ codex, name }: { codex: Props['codex']; name: string }) {
+  const [showModels, setShowModels] = useState(false);
+  const level = codex.effort ? codex.efforts.indexOf(codex.effort) : -1;
+  const selectedLabel = effortLabel(codex.effort);
+  const refresh = <IconButton icon={RefreshCw} label="刷新模型" onClick={() => void codex.connect()} disabled={codex.connection === 'checking'} />;
+  return <div className="codex-model-menu">
+    {showModels ? <>
+      <div className="codex-model-summary">
+        <IconButton icon={ChevronLeft} label="返回思考强度" onClick={() => setShowModels(false)} />
+        <h3>选择模型</h3>{refresh}
+      </div>
+      <div className="codex-model-choices">
+        {codex.models.map(model => <button key={model.model} type="button" aria-pressed={model.model === codex.model}
+          onClick={() => { codex.setModel(model.model); setShowModels(false); }}>
+          <span>{model.displayName}</span>{model.model === codex.model && <Check size={14} />}
+        </button>)}
+      </div>
+    </> : <>
+      <div className="codex-model-summary">{refresh}
+        <div className="codex-model-selection">
+          <strong aria-label={'思考强度 ' + selectedLabel}>{selectedLabel}</strong>
+          <button type="button" aria-label="更换模型" onClick={() => setShowModels(true)}>
+            <span className="codex-model-name">{name}</span><ChevronRight size={13} />
+          </button>
+        </div>
+        <IconButton icon={RotateCcw} label="恢复模型默认强度" disabled={!codex.effort || codex.effort === codex.defaultEffort}
+          onClick={() => codex.setEffort(codex.defaultEffort)} />
+      </div>
+      {codex.efforts.length > 1 && <div className="codex-effort-track">
+        <input type="range" aria-label="思考强度" aria-valuetext={selectedLabel} min={0} max={codex.efforts.length - 1}
+          step={1} value={Math.max(0, level)} onChange={event => codex.setEffort(codex.efforts[event.currentTarget.valueAsNumber])} />
+        <div className="codex-effort-marks" aria-hidden="true">
+          {codex.efforts.map((value, index) => <span key={value} title={effortLabel(value)} data-passed={index <= level} />)}
+        </div>
+      </div>}
+    </>}
+  </div>;
+}
+
+function CodexModelMenu({ codex }: { codex: Props['codex'] }) {
+  const option = codex.models.find(model => model.model === codex.model);
+  if (!option) return null;
+  const selectedLabel = effortLabel(codex.effort);
+  return <PanelPopover label={'模型与思考强度 · ' + option.displayName + ' · ' + selectedLabel} width={276}
+    className="codex-model-trigger" disabled={Boolean(codex.phase)}
+    trigger={<><span className="codex-model-name">{option.displayName}</span><span className="codex-effort-label">{selectedLabel}</span><ChevronDown size={12} /></>}>
+    {() => <CodexModelOptions codex={codex} name={option.displayName} />}
+  </PanelPopover>;
 }
 
 export function CodexDock({ codex, selection, busy, submitMessage, review, changedSinceSubmission, toggleLayer,
@@ -69,7 +128,6 @@ export function CodexDock({ codex, selection, busy, submitMessage, review, chang
         {turn.error && <p className="codex-error" role="status">{turn.error}</p>}
         {turn.review && <small className="codex-review-state">{turn.review}</small>}
       </article>)}
-      {codex.phase && <p className="codex-working" role="status">{codex.phase}</p>}
       {review && <section className="codex-review" aria-label="提案图层">
         <div className="section-heading"><h2>{review.proposal.name}</h2>
           <span className="secondary">{review.kept.length} / {review.proposal.layers.length}</span></div>
@@ -101,11 +159,9 @@ export function CodexDock({ codex, selection, busy, submitMessage, review, chang
             event.currentTarget.form?.requestSubmit();
           }
         }} />
+      {codex.phase && <p className="codex-working" role="status"><span aria-hidden="true" />{codex.phase}</p>}
       <div className="codex-composer-actions">
-        {codex.models.length > 0 && <select aria-label="Codex 图片模型" value={codex.model} disabled={Boolean(codex.phase)}
-          onChange={event => codex.setModel(event.currentTarget.value)}>
-          {codex.models.map(model => <option key={model.model} value={model.model}>{model.displayName}</option>)}
-        </select>}
+        <CodexModelMenu codex={codex} />
         {codex.phase
           ? <IconButton icon={Square} className="codex-send" label="停止 Codex" onClick={codex.stop} disabled={codex.phase === '正在停止…'} />
           : <button className="icon-button codex-send" type="submit" aria-label="发送给 Codex" title="发送给 Codex" disabled={!canSend}>

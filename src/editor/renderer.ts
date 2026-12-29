@@ -1,7 +1,12 @@
+import { adjustmentFragment } from './adjustment-shader';
+import { detailRadius } from './adjustments';
+import { type Cube } from './cube';
+import { curveResolution, curveTable, type Curves } from './curves';
 import { type AdjustmentLayer, type PaintDocument, type RasterLayer } from './document';
+import { effectCodes, loadEffectUniforms } from './effect-uniforms';
 import { bounds, corners, intersection, toLocal, toWorld, type Rect } from './geometry';
 import { context2D, encodeCanvas, makeCanvas, type RasterTile } from './raster';
-import { rasterFragment, rasterVertex, screenFragment, screenVertex, toneFragment } from './shaders';
+import { rasterFragment, rasterVertex, screenFragment, screenVertex } from './shaders';
 
 interface Target { texture: WebGLTexture; framebuffer: WebGLFramebuffer }
 interface CachedTexture { texture: WebGLTexture; revision: number; drawn: number }
@@ -29,13 +34,21 @@ function program(gl: WebGL2RenderingContext, vertex: string, fragment: string) {
 export class CanvasRenderer {
   private gl: WebGL2RenderingContext;
   private rasterProgram: WebGLProgram;
-  private toneProgram: WebGLProgram;
+  private adjustmentProgram: WebGLProgram;
+  private adjustmentLocations: Record<'view' | 'region' | 'p' | 'opacity' | 'feather' | 'masked' | 'effect', WebGLUniformLocation | null>;
+  private effectParameters = new Float32Array(40);
   private outputProgram: WebGLProgram;
+  private outputRegion: WebGLUniformLocation | null;
   private geometry: WebGLBuffer;
   private rasterArray: WebGLVertexArrayObject;
   private screenArray: WebGLVertexArrayObject;
   private positions = new Float32Array(16);
   private textures = new Map<HTMLImageElement | RasterTile, CachedTexture>();
+  private curveTexture: WebGLTexture;
+  private currentCurves: Curves | null = null;
+  private curveTables = new WeakMap<Curves, Float32Array<ArrayBuffer>>();
+  private emptyLookup: WebGLTexture;
+  private lookups = new Map<Cube, CachedTexture>();
   private serial = 0;
   private targets: [Target, Target] | null = null;
   private targetWidth = 0;
@@ -48,8 +61,25 @@ export class CanvasRenderer {
     this.gl = gl;
     this.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
     this.rasterProgram = program(gl, rasterVertex, rasterFragment);
-    this.toneProgram = program(gl, screenVertex, toneFragment);
+    this.adjustmentProgram = program(gl, screenVertex, adjustmentFragment);
     this.outputProgram = program(gl, screenVertex, screenFragment);
+    this.outputRegion = gl.getUniformLocation(this.outputProgram, 'outputRegion');
+    const location = (name: string) => gl.getUniformLocation(this.adjustmentProgram, name);
+    this.adjustmentLocations = {
+      view: location('view'), region: location('region'), p: location('p[0]'), opacity: location('opacity'),
+      feather: location('feather'), masked: location('masked'), effect: location('effect'),
+    };
+    gl.useProgram(this.adjustmentProgram);
+    gl.uniform1i(location('curves'), 1);
+    gl.uniform1i(location('lookup'), 2);
+    gl.activeTexture(gl.TEXTURE1);
+    this.curveTexture = this.texture();
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, curveResolution, 1, 0, gl.RGBA, gl.FLOAT, null);
+    gl.activeTexture(gl.TEXTURE2);
+    this.emptyLookup = this.lookupTexture(1, null);
+    gl.activeTexture(gl.TEXTURE0);
     this.geometry = required(gl.createBuffer());
     this.rasterArray = required(gl.createVertexArray());
     this.screenArray = required(gl.createVertexArray());
@@ -90,11 +120,11 @@ export class CanvasRenderer {
     return { framebuffer, texture };
   }
 
-  private resize(width: number, height: number) {
+  private resize(width: number, height: number, canvasWidth: number, canvasHeight: number) {
+    if (this.canvas.width !== canvasWidth) this.canvas.width = canvasWidth;
+    if (this.canvas.height !== canvasHeight) this.canvas.height = canvasHeight;
     if (width === this.targetWidth && height === this.targetHeight) return;
     this.releaseTargets();
-    this.canvas.width = width;
-    this.canvas.height = height;
     const first = this.target(width, height);
     try {
       this.targets = [first, this.target(width, height)];
@@ -195,63 +225,121 @@ export class CanvasRenderer {
     gl.bindTexture(gl.TEXTURE_2D, from);
   }
 
+  private lookupTexture(size: number, data: Float32Array<ArrayBuffer> | null) {
+    const gl = this.gl;
+    const texture = required(gl.createTexture());
+    gl.bindTexture(gl.TEXTURE_3D, texture);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB32F, size, size, size, 0, gl.RGB, gl.FLOAT, data);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    return texture;
+  }
+
+  private bindAdjustmentResources(layer: AdjustmentLayer) {
+    const gl = this.gl;
+    const { effect } = layer;
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.curveTexture);
+    if (effect.type === 'curves' && effect.curves !== this.currentCurves) {
+      const data = this.curveTables.get(effect.curves) ?? curveTable(effect.curves);
+      this.curveTables.set(effect.curves, data);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, curveResolution, 1, gl.RGBA, gl.FLOAT, data);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      this.currentCurves = effect.curves;
+    }
+    gl.activeTexture(gl.TEXTURE2);
+    if (effect.type === 'colorLookup' && effect.cube) {
+      const cube = effect.cube;
+      const texture = this.lookups.get(cube)?.texture ?? this.lookupTexture(cube.size, cube.entries);
+      gl.bindTexture(gl.TEXTURE_3D, texture);
+      this.lookups.set(cube, { texture, revision: 0, drawn: this.serial });
+    } else {
+      gl.bindTexture(gl.TEXTURE_3D, this.emptyLookup);
+    }
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
   private adjust(layer: AdjustmentLayer, view: Rect, from: Target, to: Target) {
     const gl = this.gl;
-    const shader = this.toneProgram;
-    this.drawScreen(shader, from.texture, to.framebuffer);
-    const { exposure, contrast, saturation, gamma, black, white } = layer.tone;
-    gl.uniform4f(gl.getUniformLocation(shader, 'view'), view.x, view.y, view.width, view.height);
-    gl.uniform4f(gl.getUniformLocation(shader, 'tone'), exposure, 1 + contrast, 1 + saturation, gamma);
-    gl.uniform2f(gl.getUniformLocation(shader, 'levels'), black / 255, white / 255);
-    gl.uniform1f(gl.getUniformLocation(shader, 'opacity'), layer.opacity);
-    gl.uniform1f(gl.getUniformLocation(shader, 'feather'), layer.feather);
-    gl.uniform1i(gl.getUniformLocation(shader, 'masked'), layer.mask ? 1 : 0);
+    this.drawScreen(this.adjustmentProgram, from.texture, to.framebuffer);
+    this.bindAdjustmentResources(layer);
+    loadEffectUniforms(layer.effect, this.effectParameters);
+    const location = this.adjustmentLocations;
+    gl.uniform4f(location.view, view.x, view.y, view.width, view.height);
+    gl.uniform4fv(location.p, this.effectParameters);
+    gl.uniform1i(location.effect, effectCodes[layer.effect.type]);
+    gl.uniform1f(location.opacity, layer.opacity);
+    gl.uniform1f(location.feather, layer.feather);
+    gl.uniform1i(location.masked, layer.mask ? 1 : 0);
     if (layer.mask) {
       const { x, y, width, height } = layer.mask;
-      gl.uniform4f(gl.getUniformLocation(shader, 'region'), x, y, x + width, y + height);
+      gl.uniform4f(location.region, x, y, x + width, y + height);
     }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
   render(doc: PaintDocument, view: Rect, width: number, height: number) {
-    this.resize(width, height);
+    const halo = doc.layers.reduce((radius, layer) => radius +
+      (layer.kind === 'adjustment' && layer.visible && layer.opacity > 0 ? detailRadius(layer.effect) : 0), 0);
+    const sx = width / view.width;
+    const sy = height / view.height;
+    const padX = Math.min(Math.ceil(halo * sx), Math.floor((this.maxTextureSize - width) / 2));
+    const padY = Math.min(Math.ceil(halo * sy), Math.floor((this.maxTextureSize - height) / 2));
+    const targetWidth = width + 2 * padX;
+    const targetHeight = height + 2 * padY;
+    const paddedView: Rect = {
+      x: view.x - padX / sx, y: view.y - padY / sy, width: targetWidth / sx, height: targetHeight / sy,
+    };
+    this.resize(targetWidth, targetHeight, width, height);
     const gl = this.gl;
     this.serial++;
     let [active, spare] = this.targets!;
-    gl.viewport(0, 0, width, height);
+    gl.viewport(0, 0, targetWidth, targetHeight);
     gl.bindFramebuffer(gl.FRAMEBUFFER, active.framebuffer);
     gl.disable(gl.SCISSOR_TEST);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    const clipped = intersection(doc.frame, view);
+    const clipped = intersection(doc.frame, paddedView);
     if (clipped) {
-      const sx = width / view.width;
-      const sy = height / view.height;
-      const left = Math.round((clipped.x - view.x) * sx);
-      const right = Math.round((clipped.x + clipped.width - view.x) * sx);
-      const top = Math.round((clipped.y - view.y) * sy);
-      const bottom = Math.round((clipped.y + clipped.height - view.y) * sy);
+      const left = Math.round((clipped.x - paddedView.x) * sx);
+      const right = Math.round((clipped.x + clipped.width - paddedView.x) * sx);
+      const top = Math.round((clipped.y - paddedView.y) * sy);
+      const bottom = Math.round((clipped.y + clipped.height - paddedView.y) * sy);
       for (const layer of doc.layers) {
         if (!layer.visible || layer.opacity === 0) continue;
         if (layer.kind === 'raster') {
           gl.bindFramebuffer(gl.FRAMEBUFFER, active.framebuffer);
           gl.enable(gl.SCISSOR_TEST);
-          gl.scissor(left, height - bottom, right - left, bottom - top);
-          this.drawRaster(layer, view, clipped);
+          gl.scissor(left, targetHeight - bottom, right - left, bottom - top);
+          this.drawRaster(layer, paddedView, clipped);
         } else {
-          this.adjust(layer, view, active, spare);
+          this.adjust(layer, paddedView, active, spare);
           [active, spare] = [spare, active];
         }
       }
     }
     this.drawScreen(this.outputProgram, active.texture, null);
+    gl.viewport(0, 0, width, height);
+    gl.uniform4f(this.outputRegion, padX / targetWidth, padY / targetHeight, width / targetWidth, height / targetHeight);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     for (const [source, cached] of this.textures) {
       if (cached.drawn !== this.serial) {
         gl.deleteTexture(cached.texture);
         this.textures.delete(source);
+      }
+    }
+    for (const [cube, cached] of this.lookups) {
+      if (cached.drawn !== this.serial) {
+        gl.deleteTexture(cached.texture);
+        this.lookups.delete(cube);
       }
     }
   }
@@ -267,11 +355,15 @@ export class CanvasRenderer {
     this.releaseTargets();
     for (const { texture } of this.textures.values()) gl.deleteTexture(texture);
     this.textures.clear();
+    gl.deleteTexture(this.curveTexture);
+    gl.deleteTexture(this.emptyLookup);
+    for (const { texture } of this.lookups.values()) gl.deleteTexture(texture);
+    this.lookups.clear();
     gl.deleteBuffer(this.geometry);
     gl.deleteVertexArray(this.rasterArray);
     gl.deleteVertexArray(this.screenArray);
     gl.deleteProgram(this.rasterProgram);
-    gl.deleteProgram(this.toneProgram);
+    gl.deleteProgram(this.adjustmentProgram);
     gl.deleteProgram(this.outputProgram);
   }
 }

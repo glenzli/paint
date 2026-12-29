@@ -11,6 +11,8 @@ export interface CodexModel {
   model: string;
   displayName: string;
   isDefault: boolean;
+  defaultReasoningEffort: string | null;
+  supportedReasoningEfforts: { reasoningEffort: string }[];
 }
 
 export interface CodexTurn {
@@ -58,7 +60,7 @@ export function codexProgress(handler: (progress: Progress) => void) {
 }
 
 export function askCodex(request: Awaited<ReturnType<typeof codexSnapshot>> & {
-  requestId: string; conversationId: string; model: string; message: string; history: unknown;
+  requestId: string; conversationId: string; model: string; effort?: string; message: string; history: unknown;
 }) {
   return invoke<Reply>('codex_chat', { request });
 }

@@ -9,6 +9,21 @@ import { type EditorSnapshot } from '../editor/store';
 type Connection = 'idle' | 'checking' | 'ready' | 'unavailable';
 interface Active { id: string; conversation: string; sent: boolean; stopped: boolean }
 type ReceiveProposal = (proposal: Proposal, version: number, turnId: string) => void;
+type ModelChoice = { model: string; effort?: string };
+const modelPreference = 'paint-codex-model';
+
+function storedChoice(): ModelChoice | null {
+  try {
+    const value = JSON.parse(localStorage.getItem(modelPreference) ?? 'null');
+    return typeof value?.model === 'string' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function optionsFor(model: CodexModel | undefined) {
+  return model?.supportedReasoningEfforts.map(item => item.reasoningEffort) ?? [];
+}
 
 function reason(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -18,7 +33,12 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
   const [connection, setConnection] = useState<Connection>(desktopCodex ? 'idle' : 'unavailable');
   const [connectionError, setConnectionError] = useState('');
   const [models, setModels] = useState<CodexModel[]>([]);
-  const [model, setModel] = useState('');
+  const [choice, setChoice] = useState(storedChoice);
+  const option = models.find(candidate => candidate.model === choice?.model) ?? models.find(candidate => candidate.isDefault) ?? models[0];
+  const model = option?.model ?? '';
+  const efforts = optionsFor(option);
+  const defaultEffort = option?.defaultReasoningEffort ?? efforts[0];
+  const effort = choice?.model === model && choice.effort && efforts.includes(choice.effort) ? choice.effort : defaultEffort;
   const [turns, setTurns] = useState<CodexTurn[]>([]);
   const [draft, setDraft] = useState('');
   const [phase, setPhase] = useState('');
@@ -38,7 +58,6 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
       const preferred = available.find(candidate => candidate.isDefault) ?? available[0];
       if (!preferred) throw new Error('当前 Codex 账号没有可用的图片模型。');
       setModels(available);
-      setModel(current => available.some(candidate => candidate.model === current) ? current : preferred.model);
       setConnection('ready');
     } catch (error) {
       setConnectionError(reason(error));
@@ -49,6 +68,10 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
   useEffect(() => {
     if (enabled && connection === 'idle') void connect();
   }, [connect, connection, enabled]);
+
+  useEffect(() => {
+    if (model) localStorage.setItem(modelPreference, JSON.stringify({ model, effort }));
+  }, [model, effort]);
 
   useEffect(() => {
     if (!desktopCodex) return;
@@ -110,7 +133,7 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
       current.sent = true;
       setPhase('正在发送给 Codex…');
       const response = await askCodex({
-        ...captured, requestId: current.id, conversationId: current.conversation, model, message, history,
+        ...captured, requestId: current.id, conversationId: current.conversation, model, effort, message, history,
       });
       if (active.current !== current) return;
       if (current.stopped) { update({ error: '已停止。' }); return; }
@@ -152,5 +175,15 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
     if (id) setTurns(previous => previous.map(turn => turn.id === id ? { ...turn, review } : turn));
   }
 
-  return { connection, connectionError, connect, models, model, setModel, turns, draft, setDraft, phase, send, stop, reset, conversationId, markReview };
+  function setModel(value: string) {
+    const candidate = models.find(item => item.model === value);
+    if (candidate && !active.current) setChoice({ model: value, effort: candidate.defaultReasoningEffort ?? optionsFor(candidate)[0] });
+  }
+
+  function setEffort(value: string | undefined) {
+    if (!active.current && (!value || efforts.includes(value))) setChoice({ model, effort: value });
+  }
+
+  return { connection, connectionError, connect, models, model, setModel, effort, defaultEffort, efforts, setEffort,
+    turns, draft, setDraft, phase, send, stop, reset, conversationId, markReview };
 }

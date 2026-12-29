@@ -5,8 +5,10 @@ import {
   Redo2, RotateCw, Save, Sun, Undo2,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
+import { newAdjustmentEffect, numericEffect, type AdjustmentType } from '../editor/adjustments';
 import { defaultBrush } from '../editor/brush';
-import { adjustment, blankDocument, imageDocument, newId, neutralTone, pixels, rotateDocument } from '../editor/document';
+import { readCube } from '../editor/cube';
+import { adjustment, blankDocument, imageDocument, newId, pixels, rotateDocument } from '../editor/document';
 import { chooseFile, confirmDiscard, fileType, saveFile } from '../editor/files';
 import { intersection, type Rect } from '../editor/geometry';
 import { decodeProject, encodeProject, isProject, MAX_FILE_BYTES } from '../editor/project';
@@ -99,7 +101,7 @@ export function App() {
       if (cancelled || task.current || editor.getSnapshot().version !== 0) return;
       const sample = imageDocument('翠鸟 · 扫描习作', image);
       sample.layers[0].name = '原始扫描';
-      sample.layers.push(adjustment('纸面色调', null, { ...neutralTone, exposure: .05 }), pixels('补笔', sample.frame));
+      sample.layers.push(adjustment(numericEffect('light', { exposure: .05 }), null, '纸面色调'), pixels('补笔', sample.frame));
       editor.replace(sample);
     })().catch(error => { if (!cancelled) setMessage(error instanceof Error ? error.message : String(error)); });
     return () => { cancelled = true; };
@@ -235,9 +237,20 @@ export function App() {
     setTab('edit');
   }
 
-  function addAdjustment() {
-    editor.addLayer(adjustment('色调调整', selection), '新建调整图层');
+  function addAdjustment(type: AdjustmentType) {
+    editor.addLayer(adjustment(newAdjustmentEffect(type), selection), '新建调整图层');
     setTab('edit');
+  }
+
+  function importLookup() {
+    if (layer?.kind !== 'adjustment' || layer.effect.type !== 'colorLookup' || layer.locked) return;
+    run(async () => {
+      const file = await chooseFile('lut');
+      if (!file) return;
+      const cube = await readCube(file);
+      editor.editLayer(layer.id, '载入颜色查找表', current => current.kind === 'adjustment' && current.effect.type === 'colorLookup'
+        ? { ...current, effect: { ...current.effect, cube } } : current);
+    });
   }
 
   function autoLevels() {
@@ -252,9 +265,15 @@ export function App() {
       const levels = region ? analyzeLevels({ ...current.doc, layers: current.doc.layers.slice(0, count) }, region) : null;
       if (!levels) { setMessage('当前区域的色阶范围不足，无法自动调整。'); return; }
       if (selected?.kind === 'adjustment' && !selected.locked) {
-        editor.editLayer(selected.id, '自动色阶', item => item.kind === 'adjustment' ? { ...item, mask, tone: { ...item.tone, ...levels } } : item);
+        editor.editLayer(selected.id, '自动色阶', item => {
+          if (item.kind !== 'adjustment' || (item.effect.type !== 'levels' && item.effect.type !== 'tone')) return item;
+          const prefix = item.effect.type === 'levels' ? 'all.' : '';
+          return { ...item, mask, effect: { ...item.effect, values: {
+            ...item.effect.values, [prefix + 'black']: levels.black, [prefix + 'white']: levels.white,
+          } } };
+        });
       } else {
-        editor.addLayer(adjustment('自动色阶', mask, { ...neutralTone, ...levels }), '自动色阶');
+        editor.addLayer(adjustment(numericEffect('levels', { 'all.black': levels.black, 'all.white': levels.white }), mask, '自动色阶'), '自动色阶');
       }
     });
   }
@@ -459,7 +478,7 @@ export function App() {
       </div>
       <Inspector snapshot={snapshot} editor={editor} layer={layer} selection={selection} tool={tool} brush={brush} setBrush={setBrush}
         preset={preset} onPreset={value => { setPreset(value); setBrush(brushPreset(brush, value)); }}
-        addRaster={addRaster} addAdjustment={addAdjustment} placeImage={placeImage} autoLevels={autoLevels}
+        addRaster={addRaster} addAdjustment={addAdjustment} placeImage={placeImage} autoLevels={autoLevels} importLookup={importLookup}
         duplicate={duplicate} remove={remove} moveLayer={moveLayer} busy={disabled}
         tab={tab} setTab={setTab} collaboration={<CodexDock key={codex.conversationId} codex={codex} selection={selection} busy={disabled}
           submitMessage={submitMessage} review={pending} changedSinceSubmission={Boolean(pending && pending.version !== snapshot.version)}

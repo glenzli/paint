@@ -1,6 +1,9 @@
-import { type AdjustmentLayer, type Layer, type PaintDocument, type RasterLayer, type Tone, newId } from './document';
+import { numericEffect, parseAdjustment, type AdjustmentEffect } from './adjustments';
+import { cubeAssetType, unpackCube, type Cube } from './cube';
+import { type AdjustmentLayer, type Layer, type PaintDocument, type RasterLayer, newId } from './document';
 import { type Placement, type Rect } from './geometry';
 import { checkImageSize, decodeImage, encodeCanvas, loadSource, RasterSurface, TILE_SIZE } from './raster';
+import { dictionary, numberIn } from './validation';
 
 const FILE_MAGIC = 0x504e5431;
 const MAX_MANIFEST = 4 * 1024 * 1024;
@@ -15,7 +18,10 @@ interface Asset {
 type DiskRaster = Omit<RasterLayer, 'surface'> & {
   width: number; height: number; source?: Asset; tiles: { key: number; image: Asset }[];
 };
-type DiskLayer = DiskRaster | AdjustmentLayer;
+type DiskEffect = Exclude<AdjustmentEffect, { type: 'colorLookup' }> | {
+  type: 'colorLookup'; strength: number; cube: (Omit<Cube, 'entries'> & { data: Asset }) | null;
+};
+type DiskLayer = DiskRaster | (Omit<AdjustmentLayer, 'effect'> & { effect: DiskEffect });
 
 export async function encodeProject(doc: PaintDocument) {
   const assets: Blob[] = [];
@@ -29,10 +35,23 @@ export async function encodeProject(doc: PaintDocument) {
   }
 
   const originals = new Map<Blob, Asset>();
+  const lookups = new Map<Cube, Asset>();
   const layers: DiskLayer[] = [];
   for (const layer of doc.layers) {
     if (layer.kind === 'adjustment') {
-      layers.push(layer);
+      const effect = layer.effect;
+      if (effect.type === 'colorLookup') {
+        let cube = null;
+        if (effect.cube) {
+          const { entries, ...metadata } = effect.cube;
+          const data = lookups.get(effect.cube) ?? add(new Blob([entries], { type: cubeAssetType }));
+          lookups.set(effect.cube, data);
+          cube = { ...metadata, data };
+        }
+        layers.push({ ...layer, effect: { ...effect, cube } });
+      } else {
+        layers.push({ ...layer, effect });
+      }
       continue;
     }
     const { surface, ...metadata } = layer;
@@ -49,7 +68,7 @@ export async function encodeProject(doc: PaintDocument) {
     layers.push({ ...metadata, width: surface.width, height: surface.height, source, tiles });
   }
 
-  const manifest = new TextEncoder().encode(JSON.stringify({ version: 1, name: doc.name, frame: doc.frame, layers }));
+  const manifest = new TextEncoder().encode(JSON.stringify({ version: 2, name: doc.name, frame: doc.frame, layers }));
   if (manifest.length > MAX_MANIFEST || size + manifest.length + 8 > MAX_FILE_BYTES) {
     throw new Error('项目超过可保存的大小。');
   }
@@ -58,16 +77,6 @@ export async function encodeProject(doc: PaintDocument) {
   view.setUint32(0, FILE_MAGIC);
   view.setUint32(4, manifest.length, true);
   return new Blob([header, manifest, ...assets], { type: 'application/x-paint-project' });
-}
-
-export function dictionary(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('文件结构无效。');
-  return value as Record<string, unknown>;
-}
-
-export function numberIn(value: unknown, min: number, max: number): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) throw new Error('文件中的数值超出范围。');
-  return value;
 }
 
 function fileText(value: unknown): string {
@@ -86,15 +95,6 @@ function rectFrom(value: unknown): Rect {
   const height = numberIn(data.height, 1, 8192);
   checkImageSize(width, height);
   return { x: numberIn(data.x, -1e7, 1e7), y: numberIn(data.y, -1e7, 1e7), width, height };
-}
-
-export function parseTone(data: Record<string, unknown>): Tone {
-  const black = numberIn(data.black, 0, 254);
-  return {
-    black, white: numberIn(data.white, black + 1, 255),
-    exposure: numberIn(data.exposure, -3, 3), contrast: numberIn(data.contrast, -1, 1),
-    saturation: numberIn(data.saturation, -1, 1), gamma: numberIn(data.gamma, 0.2, 3),
-  };
 }
 
 function parsePlacement(value: unknown): Placement {
@@ -116,22 +116,24 @@ export async function decodeProject(blob: Blob): Promise<PaintDocument> {
   const assetsStart = 8 + manifestSize;
   if (manifestSize > MAX_MANIFEST || assetsStart > blob.size) throw new Error('项目清单大小无效。');
   const manifest = dictionary(JSON.parse(await blob.slice(8, assetsStart).text()));
-  if (manifest.version !== 1) throw new Error('此项目版本暂不支持。');
+  if (manifest.version !== 1 && manifest.version !== 2) throw new Error('此项目版本暂不支持。');
   const frame = rectFrom(manifest.frame);
   if (!Array.isArray(manifest.layers) || manifest.layers.length > 256) throw new Error('项目中的图层清单无效。');
 
-  function readAsset(value: unknown) {
+  function readAsset(value: unknown, lookup = false) {
     const asset = dictionary(value);
     const offset = numberIn(asset.offset, 0, blob.size - assetsStart);
     const size = numberIn(asset.size, 1, blob.size - assetsStart - offset);
     if (!Number.isInteger(offset) || !Number.isInteger(size)) throw new Error('图像资源位置无效。');
-    const type = typeof asset.type === 'string' && /^image\/(?:png|jpeg|webp|avif|bmp|tiff|gif)$/.test(asset.type) ? asset.type : '';
-    if (asset.type && !type) throw new Error('图像资源格式无效。');
+    const type = lookup ? (asset.type === cubeAssetType ? cubeAssetType : '')
+      : typeof asset.type === 'string' && /^image\/(?:png|jpeg|webp|avif|bmp|tiff|gif)$/.test(asset.type) ? asset.type : '';
+    if ((lookup || asset.type) && !type) throw new Error('项目资源格式无效。');
     return { offset, size, blob: blob.slice(assetsStart + offset, assetsStart + offset + size, type) };
   }
 
   const ids = new Set<string>();
   const sourceCache = new Map<string, Awaited<ReturnType<typeof loadSource>>>();
+  const lookupCache = new Map<string, Cube>();
   const layers: Layer[] = [];
   for (const value of manifest.layers) {
     const data = dictionary(value);
@@ -140,7 +142,24 @@ export async function decodeProject(blob: Blob): Promise<PaintDocument> {
     ids.add(id);
     const base = { id, name: fileText(data.name), visible: fileFlag(data.visible), locked: fileFlag(data.locked), opacity: numberIn(data.opacity, 0, 1) };
     if (data.kind === 'adjustment') {
-      layers.push({ ...base, kind: 'adjustment', tone: parseTone(dictionary(data.tone)), mask: data.mask === null ? null : rectFrom(data.mask), feather: numberIn(data.feather, 0, 500) });
+      let effect: AdjustmentEffect;
+      if (manifest.version === 1) {
+        effect = numericEffect('tone', dictionary(data.tone));
+      } else {
+        const stored = dictionary(data.effect);
+        if (stored.type === 'colorLookup' && stored.cube != null) {
+          const info = dictionary(stored.cube);
+          const asset = readAsset(info.data, true);
+          const key = JSON.stringify([asset.offset, asset.size, info.name, info.size, info.min, info.max]);
+          if (asset.size > 65 ** 3 * 12) throw new Error('查找表资源过大。');
+          const cube = lookupCache.get(key) ?? unpackCube(info, await asset.blob.arrayBuffer());
+          lookupCache.set(key, cube);
+          effect = { type: 'colorLookup', strength: numberIn(stored.strength, 0, 1), cube };
+        } else {
+          effect = parseAdjustment(stored);
+        }
+      }
+      layers.push({ ...base, kind: 'adjustment', effect, mask: data.mask === null ? null : rectFrom(data.mask), feather: numberIn(data.feather, 0, 500) });
       continue;
     }
     if (data.kind !== 'raster' || !Array.isArray(data.tiles)) throw new Error('图层类型无效。');

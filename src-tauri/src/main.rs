@@ -24,6 +24,7 @@ async fn open_file(app: AppHandle, kind: String) -> Result<Response, String> {
         let dialog = match kind.as_str() {
             "image" => dialog.add_filter("图片", IMAGES),
             "proposal" => dialog.add_filter("画布提案", &["json"]),
+            "lut" => dialog.add_filter("三维颜色查找表", &["cube"]),
             _ => dialog.add_filter("Paint 项目与图片", &[&["paintdoc"], IMAGES].concat()),
         };
         let Some(path) = dialog.blocking_pick_file() else {

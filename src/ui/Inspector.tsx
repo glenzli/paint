@@ -1,11 +1,13 @@
 import { useState, type ReactNode } from 'react';
 import { ArrowDown, ArrowUp, Brush, Copy, Eye, EyeOff, FlipHorizontal2, FlipVertical2, ImagePlus, Layers3,
-  Lock, LockOpen, Plus, RotateCcw, SlidersHorizontal, Sparkles, SquareDashed, Trash2 } from 'lucide-react';
+  Lock, LockOpen, Plus, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react';
 import { type Brush as BrushSettings } from '../editor/brush';
-import { type AdjustmentLayer, type Layer, type Tone, neutralTone } from '../editor/document';
+import { adjustmentLabel, type AdjustmentType } from '../editor/adjustments';
+import { type Layer } from '../editor/document';
 import { type Rect } from '../editor/geometry';
 import { type EditorSnapshot, type EditorStore } from '../editor/store';
-import { Action, IconButton, Range } from './Controls';
+import { AdjustmentInspector, AdjustmentPicker } from './AdjustmentInspector';
+import { IconButton, Range } from './Controls';
 import { type Tool } from './tools';
 
 const presets = {
@@ -31,7 +33,8 @@ interface Props {
   preset: Preset;
   onPreset: (preset: Preset) => void;
   addRaster: () => void;
-  addAdjustment: () => void;
+  addAdjustment: (type: AdjustmentType) => void;
+  importLookup: () => void;
   placeImage: () => void;
   autoLevels: () => void;
   duplicate: () => void;
@@ -43,51 +46,8 @@ interface Props {
   collaboration: ReactNode;
 }
 
-function AdjustmentFields({ layer, editor, selection, autoLevels }: {
-  layer: AdjustmentLayer; editor: EditorStore; selection: Rect | null; autoLevels: () => void;
-}) {
-  const { tone } = layer;
-  const change = (key: keyof Tone, value: number) => {
-    editor.previewLayer(layer.id, '修改调整图层', current => current.kind === 'adjustment' && current.tone[key] !== value
-      ? { ...current, tone: { ...current.tone, [key]: value } } : current);
-  };
-  const commit = () => editor.commitPreview();
-  const field = (key: keyof Tone, label: string, min: number, max: number, step: number, display?: string) =>
-    <Range key={key} label={label} value={tone[key]} min={min} max={max} step={step}
-      display={display} change={value => change(key, value)} commit={commit} disabled={layer.locked} />;
-  return <>
-    <section className="inspector-block">
-      <div className="section-heading"><h2>色调调整</h2>
-        <IconButton icon={RotateCcw} label="重置调整参数" disabled={layer.locked} onClick={() =>
-          editor.editLayer(layer.id, '重置调整参数', value => value.kind === 'adjustment' ? { ...value, tone: { ...neutralTone } } : value)} />
-      </div>
-      {field('exposure', '曝光', -3, 3, .05, tone.exposure.toFixed(2) + ' EV')}
-      {field('contrast', '对比度', -1, 1, .01, Math.round(tone.contrast * 100) + '')}
-      {field('saturation', '饱和度', -1, 1, .01, Math.round(tone.saturation * 100) + '')}
-    </section>
-    <section className="inspector-block">
-      <div className="section-heading"><h2>色阶</h2><button className="text-button" onClick={autoLevels} disabled={layer.locked}>自动</button></div>
-      {field('black', '黑场', 0, tone.white - 1, 1)}
-      {field('white', '白场', tone.black + 1, 255, 1)}
-      {field('gamma', '中间调', .2, 3, .01, tone.gamma.toFixed(2))}
-    </section>
-    <section className="inspector-block">
-      <div className="section-heading"><h2>调整蒙版</h2><span className="secondary">{layer.mask ? '矩形区域' : '整个画布'}</span></div>
-      {layer.mask && <Range label="羽化" min={0} max={500} value={layer.feather} display={layer.feather + ' px'}
-        change={value => editor.previewLayer(layer.id, '调整蒙版羽化', current => current.kind === 'adjustment'
-          ? { ...current, feather: value } : current)} commit={commit} disabled={layer.locked} />}
-      <div className="inline-actions">
-        <Action icon={SquareDashed} onClick={() => editor.editLayer(layer.id, '按选区设置蒙版', value => value.kind === 'adjustment'
-          ? { ...value, mask: selection, feather: Math.min(value.feather, Math.floor(Math.min(selection!.width, selection!.height) / 2)) } : value)} disabled={!selection || layer.locked}>使用选区</Action>
-        <button className="text-button" disabled={!layer.mask || layer.locked} onClick={() =>
-          editor.editLayer(layer.id, '清除调整蒙版', value => value.kind === 'adjustment' ? { ...value, mask: null, feather: 0 } : value)}>清除</button>
-      </div>
-    </section>
-  </>;
-}
-
 export function Inspector(props: Props) {
-  const { snapshot, editor, layer, selection, tool, brush, setBrush, preset, onPreset, addRaster, addAdjustment,
+  const { snapshot, editor, layer, selection, tool, brush, setBrush, preset, onPreset, addRaster, addAdjustment, importLookup,
     placeImage, autoLevels, duplicate, remove, moveLayer, busy, tab, setTab, collaboration } = props;
   const [renaming, setRenaming] = useState<string | null>(null);
   const selectedIndex = snapshot.doc.layers.findIndex(value => value.id === layer?.id);
@@ -101,7 +61,7 @@ export function Inspector(props: Props) {
     <fieldset className={'panel-fields' + (tab === 'collaboration' ? ' codex-fields' : '')} disabled={busy}>
       <div className="inspector-properties">
         {tab === 'collaboration' ? collaboration
-          : layer?.kind === 'adjustment' ? <AdjustmentFields layer={layer} editor={editor} selection={selection} autoLevels={autoLevels} />
+          : layer?.kind === 'adjustment' ? <AdjustmentInspector key={layer.id} layer={layer} editor={editor} selection={selection} autoLevels={autoLevels} importLookup={importLookup} />
           : (tool === 'brush' || tool === 'erase') ? <section className="inspector-block">
             <div className="section-heading"><h2>{tool === 'brush' ? '笔刷' : '橡皮擦'}</h2>
               <select aria-label="笔刷预设" value={preset} onChange={event => onPreset(event.currentTarget.value as Preset)}>
@@ -132,7 +92,7 @@ export function Inspector(props: Props) {
         <div className="dock-heading"><h2><Layers3 size={16} strokeWidth={1.75} />图层</h2>
           <div className="inline-actions">
             <IconButton icon={ImagePlus} label="置入图片" onClick={placeImage} />
-            <IconButton icon={SlidersHorizontal} label="新建调整图层" onClick={addAdjustment} />
+            <AdjustmentPicker add={addAdjustment} disabled={busy} />
             <IconButton icon={Plus} label="新建像素图层" onClick={addRaster} />
           </div>
         </div>
@@ -161,7 +121,7 @@ export function Inspector(props: Props) {
               }} />
               : <button type="button" className="layer-label" onClick={() => { editor.select(item.id); setTab('edit'); }}
                 onDoubleClick={() => setRenaming(item.id)} title={item.name + '（双击重命名）'} aria-pressed={item.id === layer?.id}>
-                <strong>{item.name}</strong><small>{item.kind === 'adjustment' ? (item.mask ? '调整 · 带蒙版' : '调整图层') : '像素图层'}</small>
+                <strong>{item.name}</strong><small>{item.kind === 'adjustment' ? (adjustmentLabel(item.effect.type) + (item.mask ? ' · 蒙版' : '')) : '像素图层'}</small>
               </button>}
             <IconButton icon={item.locked ? Lock : LockOpen} label={(item.locked ? '解锁 ' : '锁定 ') + item.name}
               className={item.locked ? 'is-locked' : 'lock-button'} onClick={() => editor.editLayer(item.id, '图层锁定', current => ({ ...current, locked: !current.locked }))} />

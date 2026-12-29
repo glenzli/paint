@@ -1,12 +1,13 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { MAX_FILE_BYTES } from './project';
 
-type FileKind = 'document' | 'image' | 'proposal';
+type FileKind = 'document' | 'image' | 'proposal' | 'lut';
 
 const formats: Record<string, string> = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', avif: 'image/avif',
   gif: 'image/gif', bmp: 'image/bmp', tif: 'image/tiff', tiff: 'image/tiff', json: 'application/json',
   paintdoc: 'application/x-paint-project',
+  cube: 'application/x-cube',
 };
 
 export function fileType(name: string) {
@@ -26,7 +27,8 @@ export function chooseFile(kind: FileKind): Promise<File | null> {
     const input = document.createElement('input');
     input.hidden = true;
     input.type = 'file';
-    const extensions = kind === 'image' ? imageExtensions : kind === 'proposal' ? ['json'] : [...imageExtensions, 'paintdoc'];
+    const extensions = kind === 'image' ? imageExtensions : kind === 'proposal' ? ['json']
+      : kind === 'lut' ? ['cube'] : [...imageExtensions, 'paintdoc'];
     input.accept = extensions.map(extension => '.' + extension).join(',');
     document.body.append(input);
     function finish(file: File | null) {

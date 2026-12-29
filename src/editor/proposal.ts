@@ -1,7 +1,8 @@
 import { BrushStroke, defaultBrush } from './brush';
-import { adjustment, neutralTone, pixels, type Layer, type PaintDocument } from './document';
+import { numericEffect, parseAdjustment } from './adjustments';
+import { adjustment, pixels, type Layer, type PaintDocument } from './document';
 import { intersection, pixelRect, type Rect } from './geometry';
-import { dictionary, numberIn, parseTone } from './project';
+import { dictionary, numberIn } from './validation';
 
 interface ProposalBinding {
   documentId: string;
@@ -49,11 +50,11 @@ export function buildProposal(input: unknown, doc: PaintDocument, selection: Rec
   for (const entry of data.actions) {
     const action = dictionary(entry);
     if (action.kind === 'adjustment') {
-      const tone = parseTone({ ...neutralTone, ...dictionary(action.tone) });
+      const effect = action.effect == null ? numericEffect('tone', dictionary(action.tone)) : parseAdjustment(action.effect);
       const mask = action.region == null ? (selection ? clip : null) : adjustmentMask(action.region, clip);
       const requestedFeather = numberIn(action.feather ?? 0, 0, 500);
       const feather = mask ? Math.min(requestedFeather, Math.floor(Math.min(mask.width, mask.height) / 2)) : 0;
-      layers.push({ ...adjustment(actionName(action.name, '色调调整 ' + (layers.length + 1)), mask, tone), feather });
+      layers.push({ ...adjustment(effect, mask, actionName(action.name, '色调调整 ' + (layers.length + 1))), feather });
       continue;
     }
     if (action.kind !== 'stroke' || !Array.isArray(action.points) || !action.points.length || action.points.length > 256) {

@@ -1,16 +1,6 @@
 import { bounds, corners, turnPoint, type Placement, type Rect } from './geometry';
+import { adjustmentLabel, type AdjustmentEffect } from './adjustments';
 import { checkImageSize, RasterSurface, type ImageSource } from './raster';
-
-export interface Tone {
-  exposure: number;
-  contrast: number;
-  saturation: number;
-  black: number;
-  white: number;
-  gamma: number;
-}
-
-export const neutralTone: Tone = { exposure: 0, contrast: 0, saturation: 0, black: 0, white: 255, gamma: 1 };
 
 interface LayerBase { id: string; name: string; visible: boolean; locked: boolean; opacity: number }
 export interface RasterLayer extends LayerBase {
@@ -20,7 +10,7 @@ export interface RasterLayer extends LayerBase {
 }
 export interface AdjustmentLayer extends LayerBase {
   kind: 'adjustment';
-  tone: Tone;
+  effect: AdjustmentEffect;
   mask: Rect | null;
   feather: number;
 }
@@ -50,8 +40,8 @@ export function pixels(name: string, frame: Rect, source?: ImageSource): RasterL
   };
 }
 
-export function adjustment(name = '色调调整', mask: Rect | null = null, tone = neutralTone): AdjustmentLayer {
-  return { ...layerBase(name), kind: 'adjustment', tone: { ...tone }, mask, feather: 0 };
+export function adjustment(effect: AdjustmentEffect, mask: Rect | null = null, name = adjustmentLabel(effect.type)): AdjustmentLayer {
+  return { ...layerBase(name), kind: 'adjustment', effect, mask, feather: 0 };
 }
 
 export function blankDocument(name = '未命名', width = 1600, height = 1200): PaintDocument {
