@@ -1,14 +1,14 @@
 import { isTauri } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
-  Brush as BrushIcon, Check, ChevronDown, Download, FilePlus2, FolderOpen, Maximize, Minus, Moon, Plus,
+  Brush as BrushIcon, Check, ChevronDown, Download, Eye, FilePlus2, FolderOpen, Maximize, Minus, Moon, Plus,
   Redo2, RotateCw, Save, Sun, Undo2,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { newAdjustmentEffect, numericEffect, type AdjustmentType } from '../editor/adjustments';
 import { defaultBrush } from '../editor/brush';
 import { readCube } from '../editor/cube';
-import { adjustment, blankDocument, imageDocument, newId, pixels, rotateDocument } from '../editor/document';
+import { adjustment, blankDocument, imageDocument, layerMask, newId, pixels, rotateDocument, setLayerMask } from '../editor/document';
 import { chooseFile, confirmDiscard, fileType, saveFile } from '../editor/files';
 import { intersection, type Point } from '../editor/geometry';
 import { clipMask, invertMask, type Mask, type MaskMode } from '../editor/mask';
@@ -32,6 +32,14 @@ import { useSubjectSelection } from './useSubjectSelection';
 
 const native = isTauri();
 const demoURL = import.meta.env.BASE_URL + 'kingfisher.png';
+
+interface MaskEditing {
+  layerId: string;
+  documentId: string;
+  returnTool: Tool;
+  mode: 'add' | 'subtract';
+  overlay: boolean;
+}
 
 function displayName(file: File) {
   return (file.name.replace(/\.[^.]+$/, '').trim() || '未命名').slice(0, 200);
@@ -79,6 +87,7 @@ export function App() {
   const [preset, setPreset] = useState<Preset>('round');
   const [selection, setSelection] = useState<Mask | null>(null);
   const [selectionMode, setSelectionMode] = useState<MaskMode>('replace');
+  const [maskEditing, setMaskEditing] = useState<MaskEditing | null>(null);
   const [donor, setDonor] = useState<Point | null>(null);
   const [zoom, setZoom] = useState(100);
   const [zoomRequest, setZoomRequest] = useState<ZoomRequest>({ id: 0, kind: 'fit' });
@@ -94,6 +103,9 @@ export function App() {
   const task = useRef(false);
   const gestureRef = useRef(false);
   const applicable = reviews.filter(review => appliesTo(review.proposal, doc));
+  const activeMaskEdit = layer?.mask && layer.visible && !layer.locked && tool === 'mask' && tab === 'edit'
+    && maskEditing?.layerId === layer.id && maskEditing.documentId === doc.id ? maskEditing : null;
+  const paintedMask = activeMaskEdit && layer ? layerMask(layer) : null;
   const pending = applicable.find(review => review.id === activeReview) ?? applicable.at(-1);
   const display = useMemo(() => pending && pending.kept.length
     ? { ...doc, layers: [...doc.layers, ...pending.proposal.layers.filter(layer => pending.kept.includes(layer.id))] } : doc, [doc, pending]);
@@ -192,6 +204,7 @@ export function App() {
     editor.replace(document, saved);
     setReviews([]);
     setSelection(null);
+    setMaskEditing(null);
     setDonor(null);
     requestZoom('fit');
   }
@@ -384,11 +397,40 @@ export function App() {
   }
 
   function chooseTool(next: Tool) {
+    setMaskEditing(null);
     setTool(next);
     setMessage('');
     if (next === 'mask' || next === 'repair') setSelectionMode('add');
     else if (next === 'select' || next === 'lasso' || next === 'crop') setSelectionMode('replace');
     if (next === 'repair' || next === 'subject' || isRetouch(next)) setTab('edit');
+  }
+
+  function beginMaskEditing() {
+    if (!layer || layer.locked || !layer.visible) return;
+    if (!layer.mask) {
+      editor.editLayer(layer.id, '添加图层蒙版', current => current.kind === 'raster'
+        ? { ...current, mask: current.surface.bounds } : setLayerMask(current, doc.frame));
+    }
+    setMaskEditing({ layerId: layer.id, documentId: doc.id, returnTool: tool, mode: layer.mask ? 'add' : 'subtract', overlay: true });
+    setTool('mask');
+    setTab('edit');
+    setMessage('');
+  }
+
+  function finishMaskEditing() {
+    if (activeMaskEdit) setTool(activeMaskEdit.returnTool);
+    setMaskEditing(null);
+  }
+
+  function setCanvasSelection(next: Mask | null) {
+    if (!activeMaskEdit) {
+      setSelection(next);
+      return;
+    }
+    if (!next || next === paintedMask) return;
+    const current = editor.getSnapshot();
+    if (current.doc.id !== activeMaskEdit.documentId || current.selectedId !== activeMaskEdit.layerId) return;
+    editor.editLayer(activeMaskEdit.layerId, '蒙版笔画', item => item.mask && item.visible && !item.locked ? setLayerMask(item, next) : item);
   }
 
   function toggleInverse() {
@@ -429,6 +471,10 @@ export function App() {
   }, [doc.frame, selection]);
 
   useEffect(() => {
+    if (maskEditing && !activeMaskEdit) setMaskEditing(null);
+  }, [maskEditing, activeMaskEdit]);
+
+  useEffect(() => {
     function keydown(event: KeyboardEvent) {
       if (textInput(event.target) || newDialog || busy || gesture) return;
       const key = event.key.toLowerCase();
@@ -463,6 +509,7 @@ export function App() {
       if (key === 'escape') {
         if (exportMenu.current?.open) exportMenu.current.open = false;
         else if (subject.working) subject.stop();
+        else if (activeMaskEdit) finishMaskEditing();
         else if (pending) discardProposal();
         else setSelection(null);
       } else if (key === 'enter' && tool === 'crop') {
@@ -481,7 +528,7 @@ export function App() {
 
   const disabled = busy || gesture;
   const activeTool = tools.find(item => item.id === tool)!;
-  const selectOptions = isSelectionTool(tool) || tool === 'repair';
+  const selectOptions = !activeMaskEdit && (isSelectionTool(tool) || tool === 'repair');
   const proposalPanel = pending && <ProposalPanel active={pending} reviews={applicable} version={snapshot.version} busy={disabled}
     choose={setActiveReview} toggle={toggleLayer} accept={() => {
       try { acceptProposal(); } catch (error) { setMessage(error instanceof Error ? error.message : String(error)); }
@@ -524,13 +571,24 @@ export function App() {
       <div className="canvas-column">
         <div className="tool-options" aria-label="工具选项">
           <div className="tool-options-main">
-            <span className="tool-title"><activeTool.icon size={16} strokeWidth={1.75} />{activeTool.label}</span>
+            <span className="tool-title"><activeTool.icon size={16} strokeWidth={1.75} />{activeMaskEdit ? '蒙版画笔' : activeTool.label}</span>
             <span className="divider" />
             {hasBrushSize(tool) && <>
               {tool === 'brush' && <input type="color" aria-label="前景色" value={brush.color} disabled={disabled}
                 onChange={event => setBrush({ ...brush, color: event.currentTarget.value })} />}
               <label className="size-input">直径<input type="number" value={brush.size} min={1} max={256} disabled={disabled}
                 onChange={event => setBrush({ ...brush, size: Math.min(256, Math.max(1, event.currentTarget.valueAsNumber || 1)) })} />px</label>
+            </>}
+            {activeMaskEdit && <>
+              <div className="mask-paint-modes" role="group" aria-label="蒙版画笔模式">
+                <button type="button" aria-pressed={activeMaskEdit.mode === 'add'} disabled={disabled}
+                  onClick={() => setMaskEditing({ ...activeMaskEdit, mode: 'add' })}>添加</button>
+                <button type="button" aria-pressed={activeMaskEdit.mode === 'subtract'} disabled={disabled}
+                  onClick={() => setMaskEditing({ ...activeMaskEdit, mode: 'subtract' })}>减去</button>
+              </div>
+              <IconButton icon={Eye} label="显示蒙版覆盖" pressed={activeMaskEdit.overlay} disabled={disabled}
+                onClick={() => setMaskEditing({ ...activeMaskEdit, overlay: !activeMaskEdit.overlay })} />
+              <Action icon={Check} onClick={finishMaskEditing} disabled={disabled}>完成蒙版编辑</Action>
             </>}
             {tool === 'crop' && <Action icon={Check} primary onClick={applyCrop} disabled={disabled || !selection}>应用裁切</Action>}
             {selectOptions && <>
@@ -552,12 +610,15 @@ export function App() {
           <IconButton icon={RotateCw} label="旋转画布 90°" onClick={rotate} disabled={disabled} />
         </div>
         <CanvasStage doc={display} revision={snapshot.version} selected={layer?.kind === 'raster' ? layer : undefined} editor={editor} tool={tool} brush={brush}
-          selection={selection} setSelection={setSelection} selectionMode={selectionMode} hideSelection={Boolean(pending?.matchesSource) && tool !== 'mask' && tool !== 'subject'}
+          selection={paintedMask ?? selection} setSelection={setCanvasSelection} selectionMode={activeMaskEdit?.mode ?? selectionMode}
+          fillSelection={Boolean(activeMaskEdit)} hideSelection={activeMaskEdit ? !activeMaskEdit.overlay : Boolean(pending?.matchesSource) && tool !== 'mask' && tool !== 'subject'}
           donor={donor} setDonor={setDonor} onRetouch={performRetouch} onSubject={point => void subject.choose(point)} onZoom={setZoom} zoomRequest={zoomRequest} busy={busy}
           onGesture={value => { gestureRef.current = value; setGesture(value); }} onMessage={setMessage} onColor={color => { setBrush(previous => ({ ...previous, color })); setTool('brush'); }}
           onDrop={file => run(async () => { if (await permitReplacement()) await openDocument(file); })} />
       </div>
-      <Inspector snapshot={snapshot} editor={editor} layer={layer} selection={selection} editMask={mask => { setSelection(mask); chooseTool('mask'); }} tool={tool} brush={brush} setBrush={setBrush}
+      <Inspector snapshot={snapshot} editor={editor} layer={layer} selection={selection}
+        loadMask={mask => { setSelection(mask); chooseTool('mask'); }} editLayerMask={beginMaskEditing}
+        editingMask={Boolean(activeMaskEdit)} tool={tool} brush={brush} setBrush={setBrush}
         preset={preset} onPreset={value => { setPreset(value); setBrush(brushPreset(brush, value)); }}
         addRaster={addRaster} addAdjustment={addAdjustment} addLocalAdjustment={type => { addAdjustment(type); setSelection(null); }}
         placeImage={placeImage} autoLevels={autoLevels} importLookup={importLookup}

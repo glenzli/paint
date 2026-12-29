@@ -30,6 +30,7 @@ interface Props {
   setSelection: (selection: Mask | null) => void;
   selectionMode: MaskMode;
   hideSelection: boolean;
+  fillSelection: boolean;
   donor: Point | null;
   setDonor: (point: Point) => void;
   onRetouch: (tool: RetouchMode, points: readonly Point[], donor: Point) => void;
@@ -44,7 +45,7 @@ interface Props {
 }
 
 export function CanvasStage({ doc, revision, selected, editor, tool, brush, selection, setSelection, onZoom, zoomRequest,
-  selectionMode, hideSelection, donor, setDonor, onRetouch, onSubject, busy, onGesture, onColor, onMessage, onDrop }: Props) {
+  selectionMode, hideSelection, fillSelection, donor, setDonor, onRetouch, onSubject, busy, onGesture, onColor, onMessage, onDrop }: Props) {
   const stage = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const overlay = useRef<HTMLCanvasElement>(null);
@@ -68,8 +69,8 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
     width: size.width / scale,
     height: size.height / scale,
   };
-  const scene = useRef({ doc, view, size, onMessage, selection, hideSelection, brush });
-  scene.current = { doc, view, size, onMessage, selection, hideSelection, brush };
+  const scene = useRef({ doc, view, size, onMessage, selection, hideSelection, fillSelection, brush });
+  scene.current = { doc, view, size, onMessage, selection, hideSelection, fillSelection, brush };
 
   const render = useCallback(() => {
     const engine = renderer.current;
@@ -86,7 +87,7 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
 
   const drawOverlay = useCallback(() => {
     const surface = overlay.current;
-    const { size, view, selection, hideSelection, brush } = scene.current;
+    const { size, view, selection, hideSelection, fillSelection, brush } = scene.current;
     if (!surface) return;
     const width = Math.max(1, Math.ceil(size.width));
     const height = Math.max(1, Math.ceil(size.height));
@@ -94,7 +95,7 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
     if (surface.height !== height) surface.height = height;
     const ctx = context2D(surface);
     ctx.clearRect(0, 0, width, height);
-    if (!hideSelection && selection?.edits) {
+    if (!hideSelection && selection && (selection.edits || fillSelection)) {
       let cached = overlayMask.current;
       const key = [view.x, view.y, view.width, view.height, width, height].join('/');
       if (cached?.mask !== selection || cached.key !== key) {
@@ -185,7 +186,7 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
   }, [schedule]);
 
   useLayoutEffect(schedule, [schedule, doc, revision, view.x, view.y, view.width, view.height]);
-  useLayoutEffect(scheduleOverlay, [scheduleOverlay, selection, hideSelection, view.x, view.y, view.width, view.height, size]);
+  useLayoutEffect(scheduleOverlay, [scheduleOverlay, selection, hideSelection, fillSelection, view.x, view.y, view.width, view.height, size]);
   useEffect(() => {
     setCamera({ scale: null, pan: { x: 0, y: 0 } });
   }, [doc.id]);
@@ -433,7 +434,7 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
     <div className="paper-backing checker" style={displayRect(doc.frame)} />
     <canvas ref={canvas} className="render-surface" aria-label="图像画布" />
     <canvas ref={overlay} className="render-surface selection-overlay" aria-hidden="true" />
-    {(rectPreview || (selection && (!selection.edits || tool === 'crop') && !hideSelection)) && <div className={'marquee' + (tool === 'crop' ? ' crop-area' : '')}
+    {(rectPreview || (selection && (!selection.edits || tool === 'crop') && !hideSelection && !fillSelection)) && <div className={'marquee' + (tool === 'crop' ? ' crop-area' : '')}
       style={displayRect(rectPreview ?? selection!)} />}
     {donor && isRetouch(tool) && <div className="retouch-source-marker" style={{ left: (donor.x - view.x) * scale, top: (donor.y - view.y) * scale }} />}
     <div ref={cursor} className="brush-cursor" hidden />

@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { ArrowDown, ArrowUp, Brush, Copy, Eye, EyeOff, FlipHorizontal2, FlipVertical2, ImagePlus, Layers3,
-  Lock, LockOpen, Plus, SlidersHorizontal, Sparkles, SquareDashed, Trash2 } from 'lucide-react';
+  Lock, LockOpen, Paintbrush, Plus, SlidersHorizontal, Sparkles, SquareDashed, Trash2 } from 'lucide-react';
 import { type Brush as BrushSettings } from '../editor/brush';
 import { adjustmentLabel, type AdjustmentType } from '../editor/adjustments';
 import { layerMask, setLayerMask, type Layer } from '../editor/document';
@@ -27,7 +27,9 @@ interface Props {
   editor: EditorStore;
   layer: Layer | undefined;
   selection: Mask | null;
-  editMask: (mask: Mask) => void;
+  loadMask: (mask: Mask) => void;
+  editLayerMask: () => void;
+  editingMask: boolean;
   tool: Tool;
   brush: BrushSettings;
   setBrush: (brush: BrushSettings) => void;
@@ -52,8 +54,9 @@ interface Props {
 }
 
 export function Inspector(props: Props) {
-  const { snapshot, editor, layer, selection, editMask, tool, brush, setBrush, preset, onPreset, addRaster, addAdjustment, addLocalAdjustment, importLookup,
-    placeImage, autoLevels, duplicate, remove, moveLayer, busy, tab, setTab, collaboration, repairPanel, subjectPanel, proposalPanel } = props;
+  const { snapshot, editor, layer, selection, loadMask, editLayerMask, editingMask, tool, brush, setBrush, preset, onPreset, addRaster,
+    addAdjustment, addLocalAdjustment, importLookup, placeImage, autoLevels, duplicate, remove, moveLayer, busy, tab, setTab,
+    collaboration, repairPanel, subjectPanel, proposalPanel } = props;
   const [renaming, setRenaming] = useState<string | null>(null);
   const selectedIndex = snapshot.doc.layers.findIndex(value => value.id === layer?.id);
   const updateBrush = (update: Partial<BrushSettings>) => setBrush({ ...brush, ...update });
@@ -94,7 +97,7 @@ export function Inspector(props: Props) {
                   ? { ...value, placement: { ...value.placement, flipY: !value.placement.flipY } } : value)} />
             </div>
           </section>}
-        {tab === 'edit' && (tool === 'mask' || tool === 'subject') && selection && <section className="inspector-block">
+        {tab === 'edit' && !editingMask && (tool === 'mask' || tool === 'subject') && selection && <section className="inspector-block">
           <div className="inline-actions"><AdjustmentPicker local add={addLocalAdjustment} disabled={busy} /></div>
         </section>}
         {tab === 'edit' && tool !== 'repair' && tool !== 'subject' && layer && <section className="inspector-block">
@@ -104,13 +107,14 @@ export function Inspector(props: Props) {
             change={value => editor.previewLayer(layer.id, '蒙版羽化', current => current.kind === 'adjustment'
               ? { ...current, feather: value } : current.mask ? { ...current, mask: { ...current.mask, feather: value } } : current)}
             commit={() => editor.commitPreview()} />}
-          <div className="inline-actions">
-            <Action icon={SquareDashed} disabled={!selection || layer.locked} onClick={() => selection &&
-              editor.editLayer(layer.id, '按选区设置蒙版', current => setLayerMask(current, selection))}>使用选区</Action>
-            {mask && <button className="text-button" onClick={() => editMask(mask)}>载入选区</button>}
+          {!editingMask && <div className="inline-actions mask-actions">
+            <Action icon={Paintbrush} disabled={layer.locked || !layer.visible} onClick={editLayerMask}>{mask ? '编辑蒙版' : '添加蒙版'}</Action>
+            {selection && <Action icon={SquareDashed} disabled={layer.locked} onClick={() =>
+              editor.editLayer(layer.id, '按选区设置蒙版', current => setLayerMask(current, selection))}>使用选区</Action>}
+            {mask && <button className="text-button" onClick={() => loadMask(mask)}>载入选区</button>}
             {mask && <button className="text-button" disabled={layer.locked}
               onClick={() => editor.editLayer(layer.id, '清除图层蒙版', current => setLayerMask(current, null))}>清除</button>}
-          </div>
+          </div>}
         </section>}
         {tab === 'edit' && tool !== 'repair' && proposalPanel}
       </div>

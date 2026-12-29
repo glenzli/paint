@@ -50,7 +50,9 @@ const worldMasks = new WeakMap<RasterLayer, Mask>();
 
 export function layerMask(layer: Layer): Mask | null {
   if (!layer.mask) return null;
-  if (layer.kind === 'adjustment') return { ...layer.mask, feather: layer.feather };
+  if (layer.kind === 'adjustment') {
+    return (layer.mask.feather ?? 0) === layer.feather ? layer.mask : { ...layer.mask, feather: layer.feather };
+  }
   const mask = worldMasks.get(layer) ?? transformMask(layer.mask, point => toWorld(point, layer.placement, layer.surface));
   worldMasks.set(layer, mask);
   return mask;

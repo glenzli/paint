@@ -192,6 +192,15 @@ export class CanvasRenderer {
     const { surface, placement } = layer;
     const local = bounds(corners(clipped).map(point => toLocal(point, placement, surface)));
     if (!intersection(local, surface.bounds)) return;
+    const source = surface.source?.image;
+    const edited: RasterTile[] = [];
+    if (surface.edits.size) {
+      for (const key of surface.keys(local)) {
+        const tile = surface.edits.get(key);
+        if (tile) edited.push(tile);
+      }
+    }
+    if (!source && !edited.length) return;
     gl.useProgram(this.rasterProgram);
     gl.bindVertexArray(this.rasterArray);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.geometry);
@@ -202,25 +211,41 @@ export class CanvasRenderer {
     this.bindMask(this.rasterProgram, mask, view, mask?.feather ?? 0);
     gl.enable(gl.BLEND);
     gl.activeTexture(gl.TEXTURE0);
-    const source = surface.source?.image;
-    if (surface.edits.size === 0) {
-      if (source) {
-        this.sourceTexture(source);
-        this.quad(layer, surface.bounds, { x: 0, y: 0, width: 1, height: 1 });
-      }
-      return;
+    if (source) this.drawUnedited(layer, source, edited, local);
+    for (const tile of edited) {
+      this.sourceTexture(tile);
+      this.quad(layer, tile.rect, { x: 0, y: 0, width: 1, height: 1 });
     }
-    for (const key of surface.keys(local)) {
-      const edited = surface.edits.get(key);
-      if (edited) {
-        this.sourceTexture(edited);
-        this.quad(layer, edited.rect, { x: 0, y: 0, width: 1, height: 1 });
-      } else if (source) {
-        const rect = surface.tileRect(key);
+  }
+
+  // Edited tiles replace the source there, including pixels made transparent by erasing.
+  private drawUnedited(layer: RasterLayer, source: HTMLImageElement, edited: readonly RasterTile[], visible: Rect) {
+    const { width, height } = layer.surface;
+    let sourceBound = false;
+    const draw = (x: number, y: number, w: number, h: number) => {
+      const rect = { x, y, width: w, height: h };
+      if (!intersection(rect, visible)) return;
+      if (!sourceBound) {
         this.sourceTexture(source);
-        this.quad(layer, rect, { x: rect.x / surface.width, y: rect.y / surface.height, width: rect.width / surface.width, height: rect.height / surface.height });
+        sourceBound = true;
       }
+      this.quad(layer, rect, { x: x / width, y: y / height, width: w / width, height: h / height });
+    };
+    let top = 0;
+    let index = 0;
+    while (index < edited.length) {
+      const { y, height: rowHeight } = edited[index].rect;
+      draw(0, top, width, y - top);
+      let left = 0;
+      do {
+        const rect = edited[index++].rect;
+        draw(left, y, rect.x - left, rowHeight);
+        left = rect.x + rect.width;
+      } while (edited[index]?.rect.y === y);
+      draw(left, y, width - left, rowHeight);
+      top = y + rowHeight;
     }
+    draw(0, top, width, height - top);
   }
 
   private bindMask(shader: WebGLProgram, mask: Mask | null, view: Rect, feather: number) {

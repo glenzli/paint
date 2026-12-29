@@ -166,6 +166,12 @@ svg { flex: none; }
 .tool-options-main > *, .tool-options > .icon-button { flex-shrink: 0; }
 .tool-options-main > select { min-width: 90px; }
 .tool-options-main > .text-button { white-space: nowrap; }
+.mask-paint-modes {
+  display: inline-flex; padding: 2px; gap: 2px; border: 1px solid var(--line); border-radius: 7px;
+}
+.mask-paint-modes button { padding: 3px 8px; border-radius: 4px; white-space: nowrap; }
+.mask-paint-modes button[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+.mask-actions { flex-wrap: wrap; }
 .selection-feather input { width: 46px; }
 .tool-title { display: inline-flex; gap: 7px; align-items: center; white-space: nowrap; font-weight: 610; }
 .tool-title svg { color: var(--icon); }
