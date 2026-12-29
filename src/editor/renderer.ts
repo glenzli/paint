@@ -2,14 +2,16 @@ import { adjustmentFragment } from './adjustment-shader';
 import { detailRadius } from './adjustments';
 import { type Cube } from './cube';
 import { curveResolution, curveTable, type Curves } from './curves';
-import { type AdjustmentLayer, type PaintDocument, type RasterLayer } from './document';
+import { layerMask, type AdjustmentLayer, type PaintDocument, type RasterLayer } from './document';
 import { effectCodes, loadEffectUniforms } from './effect-uniforms';
 import { bounds, corners, intersection, toLocal, toWorld, type Rect } from './geometry';
+import { rasterMask, type Mask } from './mask';
 import { context2D, encodeCanvas, makeCanvas, type RasterTile } from './raster';
 import { rasterFragment, rasterVertex, screenFragment, screenVertex } from './shaders';
 
 interface Target { texture: WebGLTexture; framebuffer: WebGLFramebuffer }
 interface CachedTexture { texture: WebGLTexture; revision: number; drawn: number }
+interface Coverage { texture: WebGLTexture; key: string; region: Rect; drawn: number }
 
 function required<T>(resource: T | null): T {
   if (!resource) throw new Error('图形资源分配失败。');
@@ -44,6 +46,7 @@ export class CanvasRenderer {
   private screenArray: WebGLVertexArrayObject;
   private positions = new Float32Array(16);
   private textures = new Map<HTMLImageElement | RasterTile, CachedTexture>();
+  private masks = new Map<Mask, Coverage>();
   private curveTexture: WebGLTexture;
   private currentCurves: Curves | null = null;
   private curveTables = new WeakMap<Curves, Float32Array<ArrayBuffer>>();
@@ -72,6 +75,9 @@ export class CanvasRenderer {
     gl.useProgram(this.adjustmentProgram);
     gl.uniform1i(location('curves'), 1);
     gl.uniform1i(location('lookup'), 2);
+    gl.uniform1i(location('coverage'), 3);
+    gl.useProgram(this.rasterProgram);
+    gl.uniform1i(gl.getUniformLocation(this.rasterProgram, 'coverage'), 3);
     gl.activeTexture(gl.TEXTURE1);
     this.curveTexture = this.texture();
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -191,6 +197,9 @@ export class CanvasRenderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, this.geometry);
     gl.uniform4f(gl.getUniformLocation(this.rasterProgram, 'view'), view.x, view.y, view.width, view.height);
     gl.uniform1f(gl.getUniformLocation(this.rasterProgram, 'opacity'), layer.opacity);
+    const mask = layerMask(layer);
+    if (mask && !intersection(mask, clipped)) return;
+    this.bindMask(this.rasterProgram, mask, view, mask?.feather ?? 0);
     gl.enable(gl.BLEND);
     gl.activeTexture(gl.TEXTURE0);
     const source = surface.source?.image;
@@ -212,6 +221,39 @@ export class CanvasRenderer {
         this.quad(layer, rect, { x: rect.x / surface.width, y: rect.y / surface.height, width: rect.width / surface.width, height: rect.height / surface.height });
       }
     }
+  }
+
+  private bindMask(shader: WebGLProgram, mask: Mask | null, view: Rect, feather: number) {
+    const gl = this.gl;
+    const region = mask && intersection(mask, view);
+    gl.uniform1i(gl.getUniformLocation(shader, 'useCoverage'), region ? 1 : 0);
+    if (!mask || !region) return;
+    const sx = this.targetWidth / view.width;
+    const sy = this.targetHeight / view.height;
+    const left = Math.floor((region.x - view.x) * sx);
+    const top = Math.floor((region.y - view.y) * sy);
+    const width = Math.ceil((region.x + region.width - view.x) * sx) - left;
+    const height = Math.ceil((region.y + region.height - view.y) * sy) - top;
+    if (width < 1 || height < 1) return;
+    const raster = { x: view.x + left / sx, y: view.y + top / sy, width: width / sx, height: height / sy };
+    const key = [raster.x, raster.y, raster.width, raster.height, width, height, feather].join('/');
+    gl.activeTexture(gl.TEXTURE3);
+    let cached = this.masks.get(mask);
+    if (cached?.key !== key) {
+      const texture = cached?.texture ?? this.texture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      const image = rasterMask(mask, raster, width, height, feather);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+      image.width = 1;
+      cached = { texture, key, region: raster, drawn: this.serial };
+      this.masks.set(mask, cached);
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, cached.texture);
+      cached.drawn = this.serial;
+    }
+    gl.uniform4f(gl.getUniformLocation(shader, 'coverageRegion'), left / this.targetWidth, top / this.targetHeight,
+      width / this.targetWidth, height / this.targetHeight);
+    gl.activeTexture(gl.TEXTURE0);
   }
 
   private drawScreen(shader: WebGLProgram, from: WebGLTexture, to: WebGLFramebuffer | null) {
@@ -277,6 +319,7 @@ export class CanvasRenderer {
     gl.uniform1f(location.opacity, layer.opacity);
     gl.uniform1f(location.feather, layer.feather);
     gl.uniform1i(location.masked, layer.mask ? 1 : 0);
+    this.bindMask(this.adjustmentProgram, layer.mask?.edits ? layer.mask : null, view, layer.feather);
     if (layer.mask) {
       const { x, y, width, height } = layer.mask;
       gl.uniform4f(location.region, x, y, x + width, y + height);
@@ -314,6 +357,7 @@ export class CanvasRenderer {
       const bottom = Math.round((clipped.y + clipped.height - paddedView.y) * sy);
       for (const layer of doc.layers) {
         if (!layer.visible || layer.opacity === 0) continue;
+        if (layer.kind === 'adjustment' && layer.mask && !intersection(layer.mask, paddedView)) continue;
         if (layer.kind === 'raster') {
           gl.bindFramebuffer(gl.FRAMEBUFFER, active.framebuffer);
           gl.enable(gl.SCISSOR_TEST);
@@ -342,6 +386,12 @@ export class CanvasRenderer {
         this.lookups.delete(cube);
       }
     }
+    for (const [mask, cached] of this.masks) {
+      if (cached.drawn !== this.serial) {
+        gl.deleteTexture(cached.texture);
+        this.masks.delete(mask);
+      }
+    }
   }
 
   sample(x: number, y: number): Uint8Array {
@@ -359,6 +409,8 @@ export class CanvasRenderer {
     gl.deleteTexture(this.emptyLookup);
     for (const { texture } of this.lookups.values()) gl.deleteTexture(texture);
     this.lookups.clear();
+    for (const { texture } of this.masks.values()) gl.deleteTexture(texture);
+    this.masks.clear();
     gl.deleteBuffer(this.geometry);
     gl.deleteVertexArray(this.rasterArray);
     gl.deleteVertexArray(this.screenArray);
@@ -396,26 +448,37 @@ export async function exportImage(doc: PaintDocument, type: 'image/png' | 'image
   }
 }
 
-function renderSample(renderer: CanvasRenderer, doc: PaintDocument, region: Rect, maxEdge: number, background?: string) {
-  const scale = Math.min(1, maxEdge / Math.max(region.width, region.height));
-  const width = Math.max(1, Math.round(region.width * scale));
-  const height = Math.max(1, Math.round(region.height * scale));
+export function drawSample(renderer: CanvasRenderer, doc: PaintDocument, region: Rect, width = region.width, height = region.height, background?: string) {
   const image = makeCanvas(width, height);
   renderer.render(doc, region, width, height);
-  const ctx = context2D(image);
+  const ctx = context2D(image, true);
   if (background) {
     ctx.fillStyle = background;
     ctx.fillRect(0, 0, width, height);
   }
   ctx.drawImage(renderer.canvas, 0, 0);
-  return { image, ctx };
+  return ctx;
 }
 
-export async function captureCanvas(doc: PaintDocument, selection: Rect | null) {
+function renderSample(renderer: CanvasRenderer, doc: PaintDocument, region: Rect, maxEdge: number, background?: string) {
+  const scale = Math.min(1, maxEdge / Math.max(region.width, region.height));
+  return drawSample(renderer, doc, region, Math.max(1, Math.round(region.width * scale)), Math.max(1, Math.round(region.height * scale)), background);
+}
+
+export async function captureCanvas(doc: PaintDocument, selection: Mask | null) {
   const renderer = new CanvasRenderer(makeCanvas(1, 1));
   try {
-    const overview = renderSample(renderer, doc, doc.frame, 960, '#eeeeef').image;
-    const detail = selection ? renderSample(renderer, doc, selection, 1000, '#eeeeef').image : null;
+    const overview = renderSample(renderer, doc, doc.frame, 960, '#eeeeef').canvas;
+    const detail = selection ? renderSample(renderer, doc, selection, 1000, '#eeeeef').canvas : null;
+    if (detail && selection?.edits) {
+      const selected = rasterMask(selection, selection, detail.width, detail.height, 0);
+      const ctx = context2D(detail);
+      ctx.globalCompositeOperation = 'destination-in';
+      ctx.drawImage(selected, 0, 0);
+      ctx.globalCompositeOperation = 'destination-over';
+      ctx.fillStyle = '#dedfe2';
+      ctx.fillRect(0, 0, detail.width, detail.height);
+    }
     const [canvas, crop] = await Promise.all([encodeCanvas(overview), detail ? encodeCanvas(detail) : null]);
     return { canvas, crop };
   } finally {
@@ -423,15 +486,18 @@ export async function captureCanvas(doc: PaintDocument, selection: Rect | null) 
   }
 }
 
-export function analyzeLevels(doc: PaintDocument, region: Rect) {
+export function analyzeLevels(doc: PaintDocument, region: Rect, selection?: Mask | null) {
   const renderer = new CanvasRenderer(makeCanvas(1, 1));
   try {
-    const { image, ctx } = renderSample(renderer, doc, region, 384);
+    const ctx = renderSample(renderer, doc, region, 384);
+    const image = ctx.canvas;
     const { data } = ctx.getImageData(0, 0, image.width, image.height);
+    const coverage = selection?.edits && context2D(rasterMask(selection, region, image.width, image.height, 0), true)
+      .getImageData(0, 0, image.width, image.height).data;
     const histogram = new Uint32Array(256);
     let count = 0;
     for (let offset = 0; offset < data.length; offset += 4) {
-      if (data[offset + 3] < 128) continue;
+      if (data[offset + 3] < 128 || (coverage && coverage[offset + 3] < 128)) continue;
       histogram[Math.round(0.2126 * data[offset] + 0.7152 * data[offset + 1] + 0.0722 * data[offset + 2])]++;
       count++;
     }

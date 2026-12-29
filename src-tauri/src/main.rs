@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod codex;
+mod local_repair;
+mod subject_selection;
 
 use std::{
     fs::File,
@@ -106,6 +108,8 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(codex::CodexSessions::default())
+        .manage(local_repair::RepairJobs::default())
+        .manage(subject_selection::SubjectJobs::default())
         .invoke_handler(tauri::generate_handler![
             open_file,
             save_file,
@@ -113,7 +117,13 @@ fn main() {
             codex::codex_models,
             codex::codex_chat,
             codex::codex_cancel,
-            codex::codex_forget
+            codex::codex_forget,
+            local_repair::local_repair_status,
+            local_repair::select_repair_credential,
+            local_repair::complete_local_repair,
+            local_repair::cancel_local_repair,
+            subject_selection::select_local_subject,
+            subject_selection::cancel_local_subject
         ])
         .run(tauri::generate_context!())
         .expect("could not start Paint");

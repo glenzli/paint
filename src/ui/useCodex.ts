@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { type Brush } from '../editor/brush';
 import { askCodex, codexModels, codexProgress, codexSnapshot, desktopCodex, forgetCodex, stopCodex, type CodexModel, type CodexTurn } from '../editor/codex';
 import { newId, type PaintDocument } from '../editor/document';
-import { intersection, type Rect } from '../editor/geometry';
+import { clipMask, type Mask } from '../editor/mask';
 import { appliesTo, buildProposal, type Proposal } from '../editor/proposal';
 import { type EditorSnapshot } from '../editor/store';
 
@@ -109,12 +109,13 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
     if (desktopCodex) void forgetCodex(conversation.current).catch(() => undefined);
   }, []);
 
-  async function send(text: string, snapshot: EditorSnapshot, selection: Rect | null, brush: Brush) {
+  async function send(text: string, snapshot: EditorSnapshot, selection: Mask | null, brush: Brush) {
     const message = text.trim();
     if (!desktopCodex || connection !== 'ready' || !message || !model || active.current ||
         snapshot.doc.id !== documentId.current) return;
     const current: Active = { id: newId(), conversation: conversation.current, sent: false, stopped: false };
-    const scope = selection ? intersection(snapshot.doc.frame, selection) : null;
+    const scope = selection ? clipMask(selection, snapshot.doc.frame) : null;
+    if (selection && !scope) return;
     const history = turns.filter(turn => turn.reply).slice(-8).map(turn => ({
       user: turn.user.slice(0, 900), reply: turn.reply?.slice(0, 900), scope: turn.scope, review: turn.review,
     }));

@@ -1,14 +1,14 @@
 import { useState, type ReactNode } from 'react';
 import { ArrowDown, ArrowUp, Brush, Copy, Eye, EyeOff, FlipHorizontal2, FlipVertical2, ImagePlus, Layers3,
-  Lock, LockOpen, Plus, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react';
+  Lock, LockOpen, Plus, SlidersHorizontal, Sparkles, SquareDashed, Trash2 } from 'lucide-react';
 import { type Brush as BrushSettings } from '../editor/brush';
 import { adjustmentLabel, type AdjustmentType } from '../editor/adjustments';
-import { type Layer } from '../editor/document';
-import { type Rect } from '../editor/geometry';
+import { layerMask, setLayerMask, type Layer } from '../editor/document';
+import { type Mask } from '../editor/mask';
 import { type EditorSnapshot, type EditorStore } from '../editor/store';
 import { AdjustmentInspector, AdjustmentPicker } from './AdjustmentInspector';
-import { IconButton, Range } from './Controls';
-import { type Tool } from './tools';
+import { Action, IconButton, Range } from './Controls';
+import { isRetouch, type Tool } from './tools';
 
 const presets = {
   round: { name: '硬圆', size: 18, hardness: 0.98, opacity: 1 },
@@ -26,7 +26,8 @@ interface Props {
   snapshot: EditorSnapshot;
   editor: EditorStore;
   layer: Layer | undefined;
-  selection: Rect | null;
+  selection: Mask | null;
+  editMask: (mask: Mask) => void;
   tool: Tool;
   brush: BrushSettings;
   setBrush: (brush: BrushSettings) => void;
@@ -34,6 +35,7 @@ interface Props {
   onPreset: (preset: Preset) => void;
   addRaster: () => void;
   addAdjustment: (type: AdjustmentType) => void;
+  addLocalAdjustment: (type: AdjustmentType) => void;
   importLookup: () => void;
   placeImage: () => void;
   autoLevels: () => void;
@@ -44,14 +46,19 @@ interface Props {
   tab: 'edit' | 'collaboration';
   setTab: (tab: 'edit' | 'collaboration') => void;
   collaboration: ReactNode;
+  repairPanel: ReactNode;
+  subjectPanel: ReactNode;
+  proposalPanel: ReactNode;
 }
 
 export function Inspector(props: Props) {
-  const { snapshot, editor, layer, selection, tool, brush, setBrush, preset, onPreset, addRaster, addAdjustment, importLookup,
-    placeImage, autoLevels, duplicate, remove, moveLayer, busy, tab, setTab, collaboration } = props;
+  const { snapshot, editor, layer, selection, editMask, tool, brush, setBrush, preset, onPreset, addRaster, addAdjustment, addLocalAdjustment, importLookup,
+    placeImage, autoLevels, duplicate, remove, moveLayer, busy, tab, setTab, collaboration, repairPanel, subjectPanel, proposalPanel } = props;
   const [renaming, setRenaming] = useState<string | null>(null);
   const selectedIndex = snapshot.doc.layers.findIndex(value => value.id === layer?.id);
   const updateBrush = (update: Partial<BrushSettings>) => setBrush({ ...brush, ...update });
+  const mask = layer && layerMask(layer);
+  const feather = mask?.feather ?? 0;
 
   return <aside className="inspector" aria-label="编辑面板">
     <div className="inspector-tabs" role="group" aria-label="面板">
@@ -60,10 +67,10 @@ export function Inspector(props: Props) {
     </div>
     <fieldset className={'panel-fields' + (tab === 'collaboration' ? ' codex-fields' : '')} disabled={busy}>
       <div className="inspector-properties">
-        {tab === 'collaboration' ? collaboration
-          : layer?.kind === 'adjustment' ? <AdjustmentInspector key={layer.id} layer={layer} editor={editor} selection={selection} autoLevels={autoLevels} importLookup={importLookup} />
-          : (tool === 'brush' || tool === 'erase') ? <section className="inspector-block">
-            <div className="section-heading"><h2>{tool === 'brush' ? '笔刷' : '橡皮擦'}</h2>
+        {tab === 'collaboration' ? collaboration : tool === 'repair' ? repairPanel : tool === 'subject' ? subjectPanel
+          : layer?.kind === 'adjustment' && !isRetouch(tool) ? <AdjustmentInspector key={layer.id} layer={layer} editor={editor} autoLevels={autoLevels} importLookup={importLookup} />
+          : (tool === 'brush' || tool === 'erase' || isRetouch(tool)) ? <section className="inspector-block">
+            <div className="section-heading"><h2>{tool === 'clone' ? '仿制图章' : tool === 'heal' ? '修复画笔' : tool === 'brush' ? '笔刷' : '橡皮擦'}</h2>
               <select aria-label="笔刷预设" value={preset} onChange={event => onPreset(event.currentTarget.value as Preset)}>
                 {Object.entries(presets).map(([name, option]) => <option key={name} value={name}>{option.name}</option>)}
               </select>
@@ -71,10 +78,10 @@ export function Inspector(props: Props) {
             <Range label="直径" value={brush.size} min={1} max={256} display={brush.size + ' px'} change={size => updateBrush({ size })} />
             <Range label="硬度" value={Math.round(brush.hardness * 100)} min={0} max={100} display={Math.round(brush.hardness * 100) + '%'} change={value => updateBrush({ hardness: value / 100 })} />
             <Range label="流量" value={Math.round(brush.opacity * 100)} min={1} max={100} display={Math.round(brush.opacity * 100) + '%'} change={value => updateBrush({ opacity: value / 100 })} />
-            <div className="brush-options">
+            {isRetouch(tool) ? <p className="secondary">按住 Option 单击更换取样点。每一笔保存在独立修复层。</p> : <div className="brush-options">
               <label><input type="checkbox" checked={brush.pressure} onChange={event => updateBrush({ pressure: event.currentTarget.checked })} />压感控制直径</label>
               {tool === 'brush' && <input type="color" aria-label="画笔颜色" value={brush.color} onChange={event => updateBrush({ color: event.currentTarget.value })} />}
-            </div>
+            </div>}
           </section> : <section className="inspector-block">
             <div className="section-heading"><h2>{selection ? '选区' : '变换'}</h2></div>
             {selection ? <p className="secondary">{selection.width} × {selection.height} px</p> : null}
@@ -87,6 +94,25 @@ export function Inspector(props: Props) {
                   ? { ...value, placement: { ...value.placement, flipY: !value.placement.flipY } } : value)} />
             </div>
           </section>}
+        {tab === 'edit' && (tool === 'mask' || tool === 'subject') && selection && <section className="inspector-block">
+          <div className="inline-actions"><AdjustmentPicker local add={addLocalAdjustment} disabled={busy} /></div>
+        </section>}
+        {tab === 'edit' && tool !== 'repair' && tool !== 'subject' && layer && <section className="inspector-block">
+          <div className="section-heading"><h2>图层蒙版</h2>{mask && <span className="secondary">{mask.edits?.some(edit => edit.shape.kind === 'raster')
+            ? '主体蒙版' : mask.edits ? '路径选区' : '矩形区域'}</span>}</div>
+          {mask && <Range label="蒙版羽化" min={0} max={500} value={feather} disabled={layer.locked} display={feather + ' px'}
+            change={value => editor.previewLayer(layer.id, '蒙版羽化', current => current.kind === 'adjustment'
+              ? { ...current, feather: value } : current.mask ? { ...current, mask: { ...current.mask, feather: value } } : current)}
+            commit={() => editor.commitPreview()} />}
+          <div className="inline-actions">
+            <Action icon={SquareDashed} disabled={!selection || layer.locked} onClick={() => selection &&
+              editor.editLayer(layer.id, '按选区设置蒙版', current => setLayerMask(current, selection))}>使用选区</Action>
+            {mask && <button className="text-button" onClick={() => editMask(mask)}>载入选区</button>}
+            {mask && <button className="text-button" disabled={layer.locked}
+              onClick={() => editor.editLayer(layer.id, '清除图层蒙版', current => setLayerMask(current, null))}>清除</button>}
+          </div>
+        </section>}
+        {tab === 'edit' && tool !== 'repair' && proposalPanel}
       </div>
       <section className="layer-section" aria-label="图层">
         <div className="dock-heading"><h2><Layers3 size={16} strokeWidth={1.75} />图层</h2>
@@ -121,7 +147,7 @@ export function Inspector(props: Props) {
               }} />
               : <button type="button" className="layer-label" onClick={() => { editor.select(item.id); setTab('edit'); }}
                 onDoubleClick={() => setRenaming(item.id)} title={item.name + '（双击重命名）'} aria-pressed={item.id === layer?.id}>
-                <strong>{item.name}</strong><small>{item.kind === 'adjustment' ? (adjustmentLabel(item.effect.type) + (item.mask ? ' · 蒙版' : '')) : '像素图层'}</small>
+                <strong>{item.name}</strong><small>{(item.kind === 'adjustment' ? adjustmentLabel(item.effect.type) : '像素图层') + (item.mask ? ' · 蒙版' : '')}</small>
               </button>}
             <IconButton icon={item.locked ? Lock : LockOpen} label={(item.locked ? '解锁 ' : '锁定 ') + item.name}
               className={item.locked ? 'is-locked' : 'lock-button'} onClick={() => editor.editLayer(item.id, '图层锁定', current => ({ ...current, locked: !current.locked }))} />

@@ -1,9 +1,8 @@
 import { useState } from 'react';
-import { FolderOpen, RotateCcw, SlidersHorizontal, SquareDashed } from 'lucide-react';
+import { FolderOpen, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { adjustmentGroups, adjustmentLabel, adjustmentSpec, newAdjustmentEffect, type AdjustmentField, type AdjustmentType, type NumericEffect } from '../editor/adjustments';
 import { curveChannels, type CurveChannel } from '../editor/curves';
 import { type AdjustmentLayer } from '../editor/document';
-import { type Rect } from '../editor/geometry';
 import { type EditorStore } from '../editor/store';
 import { Action, IconButton, Range } from './Controls';
 import { CurveEditor } from './CurveEditor';
@@ -13,9 +12,10 @@ const curveLabels: Record<CurveChannel, [string, string]> = {
   rgb: ['RGB', ''], red: ['红', '#cd5555'], green: ['绿', '#4a9c63'], blue: ['蓝', '#5583ce'],
 };
 
-export function AdjustmentPicker({ add, disabled }: { add: (type: AdjustmentType) => void; disabled: boolean }) {
-  return <PanelPopover label="新建调整图层" className="icon-button" width={232} disabled={disabled}
-    trigger={<SlidersHorizontal size={17} strokeWidth={1.75} />}>
+export function AdjustmentPicker({ add, disabled, local = false }: { add: (type: AdjustmentType) => void; disabled: boolean; local?: boolean }) {
+  const label = local ? '新建局部调整' : '新建调整图层';
+  return <PanelPopover label={label} className={local ? 'button primary' : 'icon-button'} width={232} disabled={disabled}
+    trigger={local ? <><SlidersHorizontal size={14} />{label}</> : <SlidersHorizontal size={17} strokeWidth={1.75} />}>
     {close => <div className="adjustment-options">
       {adjustmentGroups.map(group => <section key={group.label}>
         <h3>{group.label}</h3>
@@ -58,8 +58,8 @@ function Field({ field, effect, disabled, change, commit }: {
     change={change} commit={commit} disabled={disabled} />;
 }
 
-export function AdjustmentInspector({ layer, editor, selection, autoLevels, importLookup }: {
-  layer: AdjustmentLayer; editor: EditorStore; selection: Rect | null; autoLevels: () => void; importLookup: () => void;
+export function AdjustmentInspector({ layer, editor, autoLevels, importLookup }: {
+  layer: AdjustmentLayer; editor: EditorStore; autoLevels: () => void; importLookup: () => void;
 }) {
   const [group, setGroup] = useState(0);
   const [channel, setChannel] = useState<CurveChannel>('rgb');
@@ -107,19 +107,6 @@ export function AdjustmentInspector({ layer, editor, selection, autoLevels, impo
           {spec.groups[group]?.fields.map(param => inspectField(param, effect))}
         </>}
       </>}
-    </section>
-    <section className="inspector-block">
-      <div className="section-heading"><h2>调整蒙版</h2><span className="secondary">{layer.mask ? '矩形区域' : '整个画布'}</span></div>
-      {layer.mask && <Range label="羽化" min={0} max={500} value={layer.feather} display={layer.feather + ' px'}
-        change={value => preview(current => ({ ...current, feather: value }))} commit={commit} disabled={layer.locked} />}
-      <div className="inline-actions">
-        <Action icon={SquareDashed} onClick={() => {
-          if (selection) editor.editLayer(layer.id, '按选区设置蒙版', value => value.kind === 'adjustment'
-            ? { ...value, mask: selection, feather: Math.min(value.feather, Math.floor(Math.min(selection.width, selection.height) / 2)) } : value);
-        }} disabled={!selection || layer.locked}>使用选区</Action>
-        <button className="text-button" disabled={!layer.mask || layer.locked} onClick={() =>
-          editor.editLayer(layer.id, '清除调整蒙版', value => value.kind === 'adjustment' ? { ...value, mask: null, feather: 0 } : value)}>清除</button>
-      </div>
     </section>
   </>;
 }

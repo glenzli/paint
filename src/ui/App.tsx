@@ -10,18 +10,25 @@ import { defaultBrush } from '../editor/brush';
 import { readCube } from '../editor/cube';
 import { adjustment, blankDocument, imageDocument, newId, pixels, rotateDocument } from '../editor/document';
 import { chooseFile, confirmDiscard, fileType, saveFile } from '../editor/files';
-import { intersection, type Rect } from '../editor/geometry';
+import { intersection, type Point } from '../editor/geometry';
+import { clipMask, invertMask, type Mask, type MaskMode } from '../editor/mask';
 import { decodeProject, encodeProject, isProject, MAX_FILE_BYTES } from '../editor/project';
 import { appliesTo, readProposal, type Proposal } from '../editor/proposal';
 import { loadSource } from '../editor/raster';
 import { analyzeLevels, exportImage } from '../editor/renderer';
+import { retouchLayer, type RetouchMode } from '../editor/retouch';
 import { EditorStore } from '../editor/store';
 import { CanvasStage, type ZoomRequest } from './CanvasStage';
-import { CodexDock, type ProposalReview } from './CodexDock';
+import { CodexDock } from './CodexDock';
 import { Action, IconButton } from './Controls';
 import { brushPreset, Inspector, type Preset } from './Inspector';
-import { textInput, tools, type Tool } from './tools';
+import { LocalRepairPanel } from './LocalRepairPanel';
+import { ProposalPanel, type ProposalReview } from './ProposalReview';
+import { SubjectSelectionPanel } from './SubjectSelectionPanel';
+import { hasBrushSize, isRetouch, isSelectionTool, textInput, tools, type Tool } from './tools';
 import { useCodex } from './useCodex';
+import { useLocalRepair } from './useLocalRepair';
+import { useSubjectSelection } from './useSubjectSelection';
 
 const native = isTauri();
 const demoURL = import.meta.env.BASE_URL + 'kingfisher.png';
@@ -70,7 +77,9 @@ export function App() {
   const [tool, setTool] = useState<Tool>('brush');
   const [brush, setBrush] = useState(defaultBrush);
   const [preset, setPreset] = useState<Preset>('round');
-  const [selection, setSelection] = useState<Rect | null>(null);
+  const [selection, setSelection] = useState<Mask | null>(null);
+  const [selectionMode, setSelectionMode] = useState<MaskMode>('replace');
+  const [donor, setDonor] = useState<Point | null>(null);
   const [zoom, setZoom] = useState(100);
   const [zoomRequest, setZoomRequest] = useState<ZoomRequest>({ id: 0, kind: 'fit' });
   const [message, setMessage] = useState('');
@@ -78,18 +87,29 @@ export function App() {
   const [gesture, setGesture] = useState(false);
   const [newDialog, setNewDialog] = useState(false);
   const [tab, setTab] = useState<'edit' | 'collaboration'>(native ? 'collaboration' : 'edit');
-  const [review, setReview] = useState<ProposalReview | null>(null);
+  const [reviews, setReviews] = useState<ProposalReview[]>([]);
+  const [activeReview, setActiveReview] = useState<string>();
   const [theme, setTheme] = useState<'light' | 'dark'>(() => localStorage.getItem('paint-theme') === 'dark' ? 'dark' : 'light');
   const exportMenu = useRef<HTMLDetailsElement>(null);
   const task = useRef(false);
-  const pending = review && appliesTo(review.proposal, doc) ? review : null;
+  const gestureRef = useRef(false);
+  const applicable = reviews.filter(review => appliesTo(review.proposal, doc));
+  const pending = applicable.find(review => review.id === activeReview) ?? applicable.at(-1);
   const display = useMemo(() => pending && pending.kept.length
     ? { ...doc, layers: [...doc.layers, ...pending.proposal.layers.filter(layer => pending.kept.includes(layer.id))] } : doc, [doc, pending]);
   const codex = useCodex(doc, tab === 'collaboration', receiveProposal);
+  const repair = useLocalRepair(editor, doc.id, native, tool === 'repair' || tool === 'subject', receiveProposal, setMessage);
+  const subject = useSubjectSelection(editor, doc.id, tool === 'subject', Boolean(native && repair.status?.hasCredential
+    && repair.status.offersSubjectSelection && !repair.checking), mask => {
+    setSelection(mask);
+    chooseTool('mask');
+    setMessage('主体已选中，可用选区画笔添加，按住 Option 减去。');
+  });
 
-  function receiveProposal(proposal: Proposal, version: number, turnId?: string) {
-    if (review?.turnId) codex.markReview(review.turnId, '已替换预览');
-    setReview({ proposal, kept: proposal.layers.map(layer => layer.id), version, turnId });
+  function receiveProposal(proposal: Proposal, version: number, turnId?: string, matchesSource?: (doc: typeof snapshot.doc) => boolean) {
+    const id = newId();
+    setReviews(current => [...current, { id, proposal, kept: proposal.layers.map(layer => layer.id), version, turnId, matchesSource }]);
+    setActiveReview(id);
   }
 
   useEffect(() => {
@@ -147,7 +167,7 @@ export function App() {
   }
 
   function run(command: () => Promise<void>) {
-    if (task.current || gesture) return;
+    if (task.current || gestureRef.current) return;
     task.current = true;
     setBusy(true);
     setMessage('');
@@ -170,8 +190,9 @@ export function App() {
 
   function replace(document: typeof doc, saved: boolean) {
     editor.replace(document, saved);
-    setReview(null);
+    setReviews([]);
     setSelection(null);
+    setDonor(null);
     requestZoom('fit');
   }
 
@@ -262,7 +283,7 @@ export function App() {
       const mask = (selected?.kind === 'adjustment' ? selected.mask : null) ?? selection;
       const region = mask ? intersection(mask, current.doc.frame) : current.doc.frame;
       const count = selected?.kind === 'adjustment' ? index : index < 0 ? current.doc.layers.length : index + 1;
-      const levels = region ? analyzeLevels({ ...current.doc, layers: current.doc.layers.slice(0, count) }, region) : null;
+      const levels = region ? analyzeLevels({ ...current.doc, layers: current.doc.layers.slice(0, count) }, region, mask) : null;
       if (!levels) { setMessage('当前区域的色阶范围不足，无法自动调整。'); return; }
       if (selected?.kind === 'adjustment' && !selected.locked) {
         editor.editLayer(selected.id, '自动色阶', item => {
@@ -306,6 +327,7 @@ export function App() {
     if (!frame) return;
     editor.edit('裁切画布', current => ({ ...current, frame }));
     setSelection(null);
+    setDonor(null);
     setTool('move');
     requestZoom('fit');
   }
@@ -313,6 +335,7 @@ export function App() {
   function rotate() {
     editor.edit('旋转画布 90°', current => rotateDocument(current, 1));
     setSelection(null);
+    setDonor(null);
     requestZoom('fit');
   }
 
@@ -329,26 +352,58 @@ export function App() {
 
   function acceptProposal() {
     if (!pending) return;
+    editor.commitPreview();
+    const current = editor.getSnapshot();
+    if (pending.matchesSource && current.version !== pending.version && !pending.matchesSource(current.doc)) {
+      setMessage('修复区域已有新编辑，请基于当前画布重新生成。');
+      setReviews(items => items.filter(item => item.id !== pending.id));
+      return;
+    }
     const layers = pending.proposal.layers.filter(item => pending.kept.includes(item.id));
     if (!layers.length) return;
     const editable = layer?.kind === 'raster' && layer.visible && !layer.locked ? layer
       : [...doc.layers, ...layers].reverse().find(item => item.kind === 'raster' && item.visible && !item.locked);
-    editor.edit('采用协作提案', current => ({ ...current, layers: [...current.layers, ...layers] }), editable?.id ?? layers.at(-1)?.id);
+    editor.edit(pending.matchesSource ? '采用本地修复' : '采用协作提案', current => ({ ...current, layers: [...current.layers, ...layers] }), editable?.id ?? layers.at(-1)?.id);
     const receipt = '已保留 ' + layers.map(item => item.name).join('、');
     codex.markReview(pending.turnId, receipt);
-    setReview(null);
+    setReviews(items => items.filter(item => item.id !== pending.id));
     setMessage(receipt);
   }
 
   function discardProposal() {
-    codex.markReview(review?.turnId, '已取消预览');
-    setReview(null);
+    if (!pending) return;
+    codex.markReview(pending.turnId, '已取消预览');
+    setReviews(items => items.filter(item => item.id !== pending.id));
   }
 
   function toggleLayer(id: string) {
-    setReview(current => current && {
+    setReviews(items => items.map(current => current.id === pending?.id ? {
       ...current,
       kept: current.kept.includes(id) ? current.kept.filter(item => item !== id) : [...current.kept, id],
+    } : current));
+  }
+
+  function chooseTool(next: Tool) {
+    setTool(next);
+    setMessage('');
+    if (next === 'mask' || next === 'repair') setSelectionMode('add');
+    else if (next === 'select' || next === 'lasso' || next === 'crop') setSelectionMode('replace');
+    if (next === 'repair' || next === 'subject' || isRetouch(next)) setTab('edit');
+  }
+
+  function toggleInverse() {
+    try { setSelection(invertMask(doc.frame, selection)); }
+    catch (error) { setMessage(error instanceof Error ? error.message : String(error)); }
+  }
+
+  function performRetouch(mode: RetouchMode, points: readonly Point[], source: Point) {
+    run(async () => {
+      editor.commitPreview();
+      const original = editor.getSnapshot().doc;
+      const patch = await retouchLayer(original, mode, points, source, brush, selection);
+      if (!patch) { setMessage('笔画没有覆盖可修复像素，请检查选区和取样点。'); return; }
+      editor.edit(patch.name, current => ({ ...current, layers: [...current.layers, patch] }));
+      setMessage('已添加 ' + patch.name + '图层');
     });
   }
 
@@ -359,15 +414,19 @@ export function App() {
   }
 
   useEffect(() => {
-    if (review && !pending) {
-      codex.markReview(review.turnId, '画布范围已更新，预览已结束');
-      setReview(null);
+    const expired = reviews.filter(review => !appliesTo(review.proposal, doc));
+    if (expired.length) {
+      for (const review of expired) codex.markReview(review.turnId, '画布范围已更新，预览已结束');
+      setReviews(items => items.filter(item => !expired.includes(item)));
     }
+  }, [doc.id, doc.frame, reviews]);
+
+  useEffect(() => {
     if (selection) {
-      const next = intersection(doc.frame, selection);
-      if (!next || next.x !== selection.x || next.y !== selection.y || next.width !== selection.width || next.height !== selection.height) setSelection(next);
+      const next = clipMask(selection, doc.frame);
+      if (next !== selection) setSelection(next);
     }
-  }, [doc.frame, pending, review, selection]);
+  }, [doc.frame, selection]);
 
   useEffect(() => {
     function keydown(event: KeyboardEvent) {
@@ -403,14 +462,15 @@ export function App() {
       }
       if (key === 'escape') {
         if (exportMenu.current?.open) exportMenu.current.open = false;
-        else if (review) discardProposal();
+        else if (subject.working) subject.stop();
+        else if (pending) discardProposal();
         else setSelection(null);
       } else if (key === 'enter' && tool === 'crop') {
         applyCrop();
       } else {
         const shortcut = tools.find(item => item.key.toLowerCase() === key);
         if (shortcut) {
-          setTool(shortcut.id);
+          chooseTool(shortcut.id);
         }
         if (key === '[' || key === ']') setBrush(previous => ({ ...previous, size: Math.min(256, Math.max(1, previous.size + (key === '[' ? -2 : 2))) }));
       }
@@ -421,6 +481,11 @@ export function App() {
 
   const disabled = busy || gesture;
   const activeTool = tools.find(item => item.id === tool)!;
+  const selectOptions = isSelectionTool(tool) || tool === 'repair';
+  const proposalPanel = pending && <ProposalPanel active={pending} reviews={applicable} version={snapshot.version} busy={disabled}
+    choose={setActiveReview} toggle={toggleLayer} accept={() => {
+      try { acceptProposal(); } catch (error) { setMessage(error instanceof Error ? error.message : String(error)); }
+    }} discard={discardProposal} />;
 
   return <div className={'app-shell' + (native ? ' native' : '')}>
     <header className="titlebar" data-tauri-drag-region>
@@ -451,9 +516,9 @@ export function App() {
     </header>
     <main className={'workspace' + (tab === 'collaboration' ? ' with-codex' : '')}>
       <nav className="tool-rail" aria-label="绘图工具">
-        {tools.map((item, index) => <div key={item.id} className={'rail-slot' + (index === 3 || index === 6 ? ' rail-break' : '')}>
+        {tools.map(item => <div key={item.id} className={'rail-slot' + (item.id === 'brush' || item.id === 'sample' ? ' rail-break' : '')}>
           <IconButton icon={item.icon} label={item.label + ' (' + item.key + ')'} pressed={tool === item.id} disabled={disabled}
-            onClick={() => { setTool(item.id); setMessage(''); }} />
+            onClick={() => chooseTool(item.id)} />
         </div>)}
       </nav>
       <div className="canvas-column">
@@ -461,33 +526,52 @@ export function App() {
           <div className="tool-options-main">
             <span className="tool-title"><activeTool.icon size={16} strokeWidth={1.75} />{activeTool.label}</span>
             <span className="divider" />
-            {tool === 'brush' || tool === 'erase' ? <>
+            {hasBrushSize(tool) && <>
               {tool === 'brush' && <input type="color" aria-label="前景色" value={brush.color} disabled={disabled}
                 onChange={event => setBrush({ ...brush, color: event.currentTarget.value })} />}
               <label className="size-input">直径<input type="number" value={brush.size} min={1} max={256} disabled={disabled}
                 onChange={event => setBrush({ ...brush, size: Math.min(256, Math.max(1, event.currentTarget.valueAsNumber || 1)) })} />px</label>
-            </> : tool === 'crop' ? <Action icon={Check} primary onClick={applyCrop} disabled={disabled || !selection}>应用裁切</Action>
-              : tool === 'select' ? <button className="text-button" disabled={!selection || disabled} onClick={() => setSelection(null)}>取消选区</button> : null}
+            </>}
+            {tool === 'crop' && <Action icon={Check} primary onClick={applyCrop} disabled={disabled || !selection}>应用裁切</Action>}
+            {selectOptions && <>
+              <select aria-label="选区组合方式" value={selectionMode} disabled={disabled}
+                onChange={event => setSelectionMode(event.currentTarget.value as MaskMode)}>
+                <option value="replace">替换选区</option><option value="add">添加选区</option><option value="subtract">减去选区</option>
+              </select>
+              <label className="size-input selection-feather">羽化<input type="number" aria-label="选区羽化" min={0} max={500} value={selection?.feather ?? 0}
+                disabled={!selection || disabled} onChange={event => {
+                  const feather = Math.min(500, Math.max(0, event.currentTarget.valueAsNumber || 0));
+                  setSelection(current => current && { ...current, feather });
+                }} />px</label>
+              <button className="text-button" disabled={disabled} onClick={toggleInverse}>反选</button>
+              <button className="text-button" disabled={!selection || disabled} onClick={() => setSelection(null)}>取消选区</button>
+            </>}
+            {isRetouch(tool) && (donor ? <button className="text-button" disabled={disabled} onClick={() => setDonor(null)}>重新取样</button>
+              : <span className="secondary">单击设取样点</span>)}
           </div>
           <IconButton icon={RotateCw} label="旋转画布 90°" onClick={rotate} disabled={disabled} />
         </div>
         <CanvasStage doc={display} revision={snapshot.version} selected={layer?.kind === 'raster' ? layer : undefined} editor={editor} tool={tool} brush={brush}
-          selection={selection} setSelection={setSelection} onZoom={setZoom} zoomRequest={zoomRequest} busy={busy}
-          onGesture={setGesture} onMessage={setMessage} onColor={color => { setBrush(previous => ({ ...previous, color })); setTool('brush'); }}
+          selection={selection} setSelection={setSelection} selectionMode={selectionMode} hideSelection={Boolean(pending?.matchesSource) && tool !== 'mask' && tool !== 'subject'}
+          donor={donor} setDonor={setDonor} onRetouch={performRetouch} onSubject={point => void subject.choose(point)} onZoom={setZoom} zoomRequest={zoomRequest} busy={busy}
+          onGesture={value => { gestureRef.current = value; setGesture(value); }} onMessage={setMessage} onColor={color => { setBrush(previous => ({ ...previous, color })); setTool('brush'); }}
           onDrop={file => run(async () => { if (await permitReplacement()) await openDocument(file); })} />
       </div>
-      <Inspector snapshot={snapshot} editor={editor} layer={layer} selection={selection} tool={tool} brush={brush} setBrush={setBrush}
+      <Inspector snapshot={snapshot} editor={editor} layer={layer} selection={selection} editMask={mask => { setSelection(mask); chooseTool('mask'); }} tool={tool} brush={brush} setBrush={setBrush}
         preset={preset} onPreset={value => { setPreset(value); setBrush(brushPreset(brush, value)); }}
-        addRaster={addRaster} addAdjustment={addAdjustment} placeImage={placeImage} autoLevels={autoLevels} importLookup={importLookup}
+        addRaster={addRaster} addAdjustment={addAdjustment} addLocalAdjustment={type => { addAdjustment(type); setSelection(null); }}
+        placeImage={placeImage} autoLevels={autoLevels} importLookup={importLookup}
         duplicate={duplicate} remove={remove} moveLayer={moveLayer} busy={disabled}
-        tab={tab} setTab={setTab} collaboration={<CodexDock key={codex.conversationId} codex={codex} selection={selection} busy={disabled}
-          submitMessage={submitMessage} review={pending} changedSinceSubmission={Boolean(pending && pending.version !== snapshot.version)}
-          toggleLayer={toggleLayer} readProposal={openProposal} acceptProposal={acceptProposal} discardProposal={discardProposal} />} />
+        tab={tab} setTab={setTab} proposalPanel={proposalPanel} repairPanel={<LocalRepairPanel repair={repair} selection={selection} proposalPanel={proposalPanel} />}
+        subjectPanel={<SubjectSelectionPanel connection={repair} subject={subject} />}
+        collaboration={<CodexDock key={codex.conversationId} codex={codex} selection={selection} busy={disabled}
+          submitMessage={submitMessage} reviewId={pending?.id} proposalPanel={proposalPanel} readProposal={openProposal} />} />
     </main>
     <footer className="statusbar">
       <div className="status-left">
         <span className="image-size">{doc.frame.width} × {doc.frame.height} px</span><span className="divider" />
-        <span role="status" className="status-message">{busy ? '正在处理…' : pending ? '协作提案预览 · ' + pending.kept.length + ' 层' : message || (snapshot.dirty ? '有未保存的更改' : '就绪')}</span>
+        <span role="status" className="status-message">{busy ? '正在处理…' : subject.working ? 'SAM 主体选择中…'
+          : repair.working ? '本地 AI 修复中…' : pending ? '提案预览 · ' + pending.kept.length + ' 层' : message || (snapshot.dirty ? '有未保存的更改' : '就绪')}</span>
       </div>
       <div className="zoom-actions">
         <IconButton icon={Minus} label="缩小" onClick={() => requestZoom('out')} />

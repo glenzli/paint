@@ -2,7 +2,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { type Brush } from './brush';
 import { type PaintDocument } from './document';
-import { type Rect } from './geometry';
+import { type Mask } from './mask';
 import { captureCanvas } from './renderer';
 
 export const desktopCodex = isTauri();
@@ -36,7 +36,7 @@ function dataUrl(blob: Blob): Promise<string> {
   });
 }
 
-export async function codexSnapshot(doc: PaintDocument, selection: Rect | null, brush: Brush, previousReview: string | null) {
+export async function codexSnapshot(doc: PaintDocument, selection: Mask | null, brush: Brush, previousReview: string | null) {
   const { canvas, crop } = await captureCanvas(doc, selection);
   const [image, detail] = await Promise.all([dataUrl(canvas), crop ? dataUrl(crop) : null]);
   return {
@@ -44,7 +44,7 @@ export async function codexSnapshot(doc: PaintDocument, selection: Rect | null, 
     selection: detail,
     context: {
       canvas: { width: doc.frame.width, height: doc.frame.height },
-      selection: selection && { ...selection, x: selection.x - doc.frame.x, y: selection.y - doc.frame.y },
+      selection: selection && { x: selection.x - doc.frame.x, y: selection.y - doc.frame.y, width: selection.width, height: selection.height },
       activeBrush: { color: brush.color, size: brush.size, hardness: brush.hardness, opacity: brush.opacity },
       previousReview,
     },

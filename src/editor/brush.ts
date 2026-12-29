@@ -1,5 +1,7 @@
 import { type RasterLayer } from './document';
-import { bounds, clamp, corners, intersection, toLocal, type Point, type Rect } from './geometry';
+import { clamp, intersection, pixelRect, toLocal, type Point, type Rect } from './geometry';
+import { rasterMask, transformMask, type Mask } from './mask';
+import { context2D, makeCanvas } from './raster';
 import { type PixelChange } from './store';
 
 export interface Brush {
@@ -21,9 +23,14 @@ export class BrushStroke {
   private distanceToNext = 0;
   private before = new Map<number, ImageData | null>();
   private clip: Rect | null;
+  private mask: Mask | null;
+  private maskTiles = new Map<number, HTMLCanvasElement>();
+  private stampCanvas: HTMLCanvasElement | null = null;
 
-  constructor(private layer: RasterLayer, private brush: Brush, clip: Rect, private erase = false) {
-    this.clip = intersection(layer.surface.bounds, bounds(corners(clip).map(point => toLocal(point, layer.placement, layer.surface))));
+  constructor(private layer: RasterLayer, private brush: Brush, clip: Mask, private erase = false) {
+    const shape = transformMask(clip, point => toLocal(point, layer.placement, layer.surface));
+    this.clip = intersection(layer.surface.bounds, shape);
+    this.mask = shape.edits || shape.feather ? shape : null;
   }
 
   add(world: StrokePoint) {
@@ -55,11 +62,28 @@ export class BrushStroke {
     const area = intersection(this.clip!, { x: x - radius - 1, y: y - radius - 1, width: 2 * radius + 2, height: 2 * radius + 2 });
     if (!area) return;
     for (const key of surface.keys(area)) {
+      const tileRect = surface.tileRect(key);
+      const patch = this.mask && intersection(tileRect, pixelRect(area, { x: area.x + area.width, y: area.y + area.height }));
+      let canvas = null;
+      if (patch && this.mask) {
+        const mask = this.maskTiles.get(key) ?? rasterMask(this.mask, tileRect, tileRect.width, tileRect.height);
+        this.maskTiles.set(key, mask);
+        canvas = this.stampCanvas ??= makeCanvas(patch.width, patch.height);
+        if (canvas.width !== patch.width || canvas.height !== patch.height) {
+          canvas.width = patch.width;
+          canvas.height = patch.height;
+        }
+        const tmp = context2D(canvas);
+        tmp.clearRect(0, 0, patch.width, patch.height);
+        this.paintDab(tmp, x - patch.x, y - patch.y, radius);
+        tmp.save();
+        tmp.globalCompositeOperation = 'destination-in';
+        tmp.drawImage(mask, tileRect.x - patch.x, tileRect.y - patch.y);
+        tmp.restore();
+      }
       const prior = surface.edits.get(key);
       if (!this.before.has(key)) this.before.set(key, prior ? prior.ctx.getImageData(0, 0, prior.rect.width, prior.rect.height) : null);
       const { ctx, rect } = surface.editableTile(key);
-      const cx = x - rect.x;
-      const cy = y - rect.y;
       const clip = this.clip!;
       ctx.save();
       ctx.beginPath();
@@ -67,21 +91,25 @@ export class BrushStroke {
       ctx.clip();
       ctx.globalAlpha = this.brush.opacity;
       ctx.globalCompositeOperation = this.erase ? 'destination-out' : 'source-over';
-      const color = this.erase ? '#000000' : this.brush.color;
-      if (this.brush.hardness >= 0.99) {
-        ctx.fillStyle = color;
-      } else {
-        const fade = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
-        fade.addColorStop(this.brush.hardness, color);
-        fade.addColorStop(1, `${color}00`);
-        ctx.fillStyle = fade;
-      }
-      ctx.beginPath();
-      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-      ctx.fill();
+      if (canvas && patch) ctx.drawImage(canvas, patch.x - rect.x, patch.y - rect.y);
+      else this.paintDab(ctx, x - rect.x, y - rect.y, radius);
       ctx.restore();
       surface.edits.get(key)!.revision++;
     }
+  }
+
+  private paintDab(ctx: CanvasRenderingContext2D, x: number, y: number, radius: number) {
+    const color = this.erase ? '#000000' : this.brush.color;
+    if (this.brush.hardness >= 0.99) ctx.fillStyle = color;
+    else {
+      const fade = ctx.createRadialGradient(x, y, 0, x, y, radius);
+      fade.addColorStop(this.brush.hardness, color);
+      fade.addColorStop(1, `${color}00`);
+      ctx.fillStyle = fade;
+    }
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fill();
   }
 
   cancel() {

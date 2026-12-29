@@ -1,5 +1,6 @@
 import { curveResolution } from './curves';
 import { effectCodes } from './effect-uniforms';
+import { maskSampling } from './shaders';
 
 export const adjustmentFragment = [
   '#version 300 es',
@@ -18,6 +19,8 @@ uniform vec4 p[10];
 uniform float opacity, feather;
 uniform bool masked;
 uniform int effect;
+
+${maskSampling}
 
 float luma(vec3 c) { return dot(c, vec3(.2126, .7152, .0722)); }
 
@@ -214,7 +217,9 @@ vec3 grade(vec3 c) {
 void main() {
   vec4 inputColor = texture(image, uv);
   float amount = opacity;
-  if (masked) {
+  if (useCoverage) {
+    amount *= maskAt(vec2(uv.x, 1.0 - uv.y));
+  } else if (masked) {
     vec2 point = view.xy + vec2(uv.x, 1.0 - uv.y) * view.zw;
     vec2 d = min(point - region.xy, region.zw - point);
     float edge = min(d.x, d.y);

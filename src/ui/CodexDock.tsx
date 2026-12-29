@@ -1,30 +1,19 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { ArrowUp, Brush, Check, ChevronDown, ChevronLeft, ChevronRight, FileJson2, MessageCircle, Plus, RefreshCw, RotateCcw, Scan, SlidersHorizontal, Square, SquareDashed } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, FileJson2, MessageCircle, Plus, RefreshCw, RotateCcw, Scan, Square, SquareDashed } from 'lucide-react';
 import { desktopCodex } from '../editor/codex';
 import { type Rect } from '../editor/geometry';
-import { type Proposal } from '../editor/proposal';
 import { Action, IconButton } from './Controls';
 import { PanelPopover } from './PanelPopover';
 import { type useCodex } from './useCodex';
-
-export interface ProposalReview {
-  proposal: Proposal;
-  kept: string[];
-  version: number;
-  turnId?: string;
-}
 
 interface Props {
   codex: ReturnType<typeof useCodex>;
   selection: Rect | null;
   busy: boolean;
   submitMessage: (message: string) => void;
-  review: ProposalReview | null;
-  changedSinceSubmission: boolean;
-  toggleLayer: (id: string) => void;
+  reviewId?: string;
+  proposalPanel: ReactNode;
   readProposal: () => void;
-  acceptProposal: () => void;
-  discardProposal: () => void;
 }
 
 const effortNames: Record<string, string> = {
@@ -85,15 +74,14 @@ function CodexModelMenu({ codex }: { codex: Props['codex'] }) {
   </PanelPopover>;
 }
 
-export function CodexDock({ codex, selection, busy, submitMessage, review, changedSinceSubmission, toggleLayer,
-  readProposal, acceptProposal, discardProposal }: Props) {
+export function CodexDock({ codex, selection, busy, submitMessage, reviewId, proposalPanel, readProposal }: Props) {
   const { draft, setDraft } = codex;
   const history = useRef<HTMLDivElement>(null);
   const canSend = !busy && !codex.phase && codex.connection === 'ready' && Boolean(codex.model && draft.trim());
   useEffect(() => {
     const panel = history.current;
     if (panel) panel.scrollTop = panel.scrollHeight;
-  }, [codex.turns, codex.phase, review?.proposal]);
+  }, [codex.turns, codex.phase, reviewId]);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -117,7 +105,7 @@ export function CodexDock({ codex, selection, busy, submitMessage, review, chang
           ? <p className="codex-empty" role="status">正在连接本机 Codex…</p>
           : codex.connection === 'unavailable' ? <div className="codex-empty codex-retry">
             <p role="status">{codex.connectionError}</p><Action icon={RefreshCw} onClick={() => void codex.connect()}>重新连接</Action>
-          </div> : codex.turns.length === 0 && !review
+          </div> : codex.turns.length === 0 && !reviewId
             ? <p className="codex-empty">圈选画面，然后告诉 Codex 要补哪几笔，或哪里需要调色。</p> : null}
       {codex.turns.map(turn => <article key={turn.id} className="codex-turn">
         <div className="codex-user">
@@ -128,24 +116,7 @@ export function CodexDock({ codex, selection, busy, submitMessage, review, chang
         {turn.error && <p className="codex-error" role="status">{turn.error}</p>}
         {turn.review && <small className="codex-review-state">{turn.review}</small>}
       </article>)}
-      {review && <section className="codex-review" aria-label="提案图层">
-        <div className="section-heading"><h2>{review.proposal.name}</h2>
-          <span className="secondary">{review.kept.length} / {review.proposal.layers.length}</span></div>
-        {changedSinceSubmission && <p className="secondary">发送后画布有过编辑。预览已叠加在当前画布上。</p>}
-        <div className="proposal-items">
-          {review.proposal.layers.map(layer => {
-            const Icon = layer.kind === 'raster' ? Brush : SlidersHorizontal;
-            return <label key={layer.id} className="proposal-item">
-              <input type="checkbox" checked={review.kept.includes(layer.id)} onChange={() => toggleLayer(layer.id)} />
-              <Icon size={14} /><span title={layer.name}>{layer.name}</span>
-            </label>;
-          })}
-        </div>
-        <div className="inline-actions">
-          <Action primary onClick={acceptProposal} disabled={busy || !review.kept.length}>保留所选</Action>
-          <Action onClick={discardProposal} disabled={busy}>取消预览</Action>
-        </div>
-      </section>}
+      {proposalPanel}
     </div>
     {desktopCodex && <form className="codex-composer" onSubmit={submit}>
       <div className="codex-scope" title="发送时附带当前画布和选区裁图">

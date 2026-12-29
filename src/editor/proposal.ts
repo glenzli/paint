@@ -1,7 +1,8 @@
 import { BrushStroke, defaultBrush } from './brush';
 import { numericEffect, parseAdjustment } from './adjustments';
 import { adjustment, pixels, type Layer, type PaintDocument } from './document';
-import { intersection, pixelRect, type Rect } from './geometry';
+import { pixelRect, type Rect } from './geometry';
+import { clipMask, type Mask } from './mask';
 import { dictionary, numberIn } from './validation';
 
 interface ProposalBinding {
@@ -14,7 +15,7 @@ export interface Proposal extends ProposalBinding {
   layers: Layer[];
 }
 
-export async function readProposal(file: File, doc: PaintDocument, selection: Rect | null): Promise<Proposal> {
+export async function readProposal(file: File, doc: PaintDocument, selection: Mask | null): Promise<Proposal> {
   if (file.size > 128 * 1024) throw new Error('提案文件超过 128 KB。');
   return buildProposal(JSON.parse(await file.text()), doc, selection);
 }
@@ -23,27 +24,27 @@ function actionName(value: unknown, fallback: string) {
   return typeof value === 'string' && value.trim() ? value.trim().slice(0, 80) : fallback;
 }
 
-function adjustmentMask(region: unknown, clip: Rect): Rect {
+function adjustmentMask(region: unknown, clip: Mask): Mask {
   const data = dictionary(region);
   const x = numberIn(data.x, 0, 1);
   const y = numberIn(data.y, 0, 1);
   const width = numberIn(data.width, Number.EPSILON, 1);
   const height = numberIn(data.height, Number.EPSILON, 1);
   if (x + width > 1.00001 || y + height > 1.00001) throw new Error('调整区域超出了选区。');
-  const mask = intersection(clip, pixelRect({ x: clip.x + x * clip.width, y: clip.y + y * clip.height },
+  const mask = clipMask(clip, pixelRect({ x: clip.x + x * clip.width, y: clip.y + y * clip.height },
     { x: clip.x + (x + width) * clip.width, y: clip.y + (y + height) * clip.height }));
   if (!mask) throw new Error('调整区域为空。');
   return mask;
 }
 
-export function buildProposal(input: unknown, doc: PaintDocument, selection: Rect | null): Proposal {
+export function buildProposal(input: unknown, doc: PaintDocument, selection: Mask | null): Proposal {
   const data = dictionary(input);
   if (data.version !== 1 || !Array.isArray(data.actions) || !data.actions.length || data.actions.length > 32) {
     throw new Error('提案需要 1 至 32 条有效操作。');
   }
   const name = actionName(data.name, '协作提案');
   const { frame } = doc;
-  const clip = selection ? intersection(frame, selection) : frame;
+  const clip: Mask | null = selection ? clipMask(selection, frame) : frame;
   if (!clip) throw new Error('协作选区与画布不相交。');
   const layers: Layer[] = [];
   let totalStamps = 0;
@@ -53,7 +54,7 @@ export function buildProposal(input: unknown, doc: PaintDocument, selection: Rec
       const effect = action.effect == null ? numericEffect('tone', dictionary(action.tone)) : parseAdjustment(action.effect);
       const mask = action.region == null ? (selection ? clip : null) : adjustmentMask(action.region, clip);
       const requestedFeather = numberIn(action.feather ?? 0, 0, 500);
-      const feather = mask ? Math.min(requestedFeather, Math.floor(Math.min(mask.width, mask.height) / 2)) : 0;
+      const feather = mask ? Math.min(Math.max(requestedFeather, mask.feather ?? 0), Math.floor(Math.min(mask.width, mask.height) / 2)) : 0;
       layers.push({ ...adjustment(effect, mask, actionName(action.name, '色调调整 ' + (layers.length + 1))), feather });
       continue;
     }
