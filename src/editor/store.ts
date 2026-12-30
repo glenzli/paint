@@ -1,4 +1,4 @@
-import { type Layer, type PaintDocument, blankDocument } from './document';
+import { type Layer, type PaintDocument, blankDocument, newId } from './document';
 import { addLayerToStack, changeLayer, checkLayerTree, findLayer } from './layers';
 import { checkPlans, type SavedPlan } from './plans';
 
@@ -24,7 +24,7 @@ const HISTORY_LENGTH = 60;
 
 export class EditorStore {
   private clock = 0;
-  private state: Version = { doc: blankDocument(), selectedId: null, version: 0 };
+  private state: Version = { doc: { ...blankDocument(), artworkRevision: newId() }, selectedId: null, version: 0 };
   private savedVersion = 0;
   private planVersion = 0;
   private savedPlanVersion = 0;
@@ -60,7 +60,7 @@ export class EditorStore {
 
   replace(doc: PaintDocument, saved = true, layerId?: string | null) {
     const selectedId = findLayer(doc.layers, layerId)?.layer.id ?? doc.layers.at(-1)?.id ?? null;
-    this.state = { doc, selectedId, version: ++this.clock };
+    this.state = { doc: doc.artworkRevision ? doc : { ...doc, artworkRevision: newId() }, selectedId, version: ++this.clock };
     this.preview = null;
     this.past = [];
     this.future = [];
@@ -98,7 +98,9 @@ export class EditorStore {
   private commit(doc: PaintDocument, label: string, selectedId: string | null, change?: PixelChange) {
     if (doc === this.state.doc && !change) return;
     if (doc.plans !== this.state.doc.plans) this.planVersion++;
-    const next = { doc, selectedId, version: ++this.clock };
+    const before = this.state.doc;
+    const artworkChanged = Boolean(change) || doc.layers !== before.layers || doc.frame !== before.frame || doc.workingSpace !== before.workingSpace;
+    const next = { doc: artworkChanged ? { ...doc, artworkRevision: newId() } : doc, selectedId, version: ++this.clock };
     this.past.push({ before: artworkVersion(this.state), after: artworkVersion(next), label, change });
     this.state = next;
     this.future = [];

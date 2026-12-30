@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { type BrushPreferences } from '../editor/brush-library';
-import { askCodex, codexModels, codexProgress, codexSnapshot, desktopCodex, forgetCodex, generateSketch, stopCodex,
-  type CodexMode, type CodexModel, type CodexTurn } from '../editor/codex';
+import { askCodex, codexModels, codexProgress, codexSnapshot, desktopCodex, forgetCodex, generateSketch, generateStyle, stopCodex,
+  type CodexMode, type CodexModel, type CodexTurn, type StyleImageInput } from '../editor/codex';
 import { persistCodexHistory, restoreCodexHistory } from '../editor/codex-history';
 import { newId, type PaintDocument } from '../editor/document';
 import { clipMask, type Mask } from '../editor/mask';
@@ -10,7 +10,7 @@ import { appliesTo, buildProposal, buildSketchProposal, type Proposal } from '..
 import { type EditorSnapshot } from '../editor/store';
 
 type Connection = 'idle' | 'checking' | 'ready' | 'unavailable';
-interface Active { id: string; conversation: string; sent: boolean; stopped: boolean }
+interface Active { id: string; conversation: string; sent: boolean; stopped: boolean; style?: 'trial' | 'transfer' }
 interface Transcript { documentId: string; turns: CodexTurn[] }
 type ReceiveProposal = (proposal: Proposal, turnId: string) => void;
 type ModelChoice = { model: string; effort?: string };
@@ -87,9 +87,11 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
   useEffect(() => {
     if (!desktopCodex) return;
     const unsubscribe = codexProgress(progress => {
-      if (active.current?.id !== progress.requestId || active.current.stopped) return;
+      const job = active.current;
+      if (job?.id !== progress.requestId || job.stopped) return;
       setPhase(progress.phase === 'connecting' ? '正在连接本机 Codex…'
-        : progress.phase === 'generating' ? 'Codex 正在参照草图生成…' : 'Codex 正在查看画布…');
+        : progress.phase === 'generating' ? (job.style === 'trial' ? 'Codex 正在试画…'
+          : job.style === 'transfer' ? 'Codex 正在转换画风…' : 'Codex 正在参照草图生成…') : 'Codex 正在查看画布…');
     });
     return () => { void unsubscribe.then(remove => remove()).catch(() => undefined); };
   }, []);
@@ -128,6 +130,45 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
 
   function changeTurns(update: (previous: CodexTurn[]) => CodexTurn[]) {
     setTranscript(previous => previous.documentId === doc.id ? { ...previous, turns: update(previous.turns) } : previous);
+  }
+
+  async function drawStyle<T>(prepare: () => Promise<StyleImageInput>,
+    complete: (image: Awaited<ReturnType<typeof generateStyle>>, id: string, check: () => void) => Promise<T>,
+    log?: Pick<CodexTurn, 'user' | 'scope'>) {
+    if (!desktopCodex || connection !== 'ready' || !model || active.current) throw new Error('请先连接 Codex，或等待本轮完成。');
+    const current: Active = { id: newId(), conversation: conversation.current, sent: false, stopped: false,
+      style: log ? 'transfer' : 'trial' };
+    active.current = current;
+    setPhase('正在准备画风参考…');
+    if (log) changeTurns(previous => [...previous.slice(-79), { id: current.id, ...log }]);
+    const update = (patch: Partial<CodexTurn>) => {
+      if (log) changeTurns(previous => previous.map(turn => turn.id === current.id ? { ...turn, ...patch } : turn));
+    };
+    const check = () => {
+      if (active.current !== current || current.stopped) throw new DOMException('已停止画风生成。', 'AbortError');
+    };
+    try {
+      const input = await prepare();
+      check();
+      current.sent = true;
+      const generated = await generateStyle({ ...input, requestId: current.id, model, effort });
+      check();
+      const result = await complete(generated, current.id, check);
+      update({ reply: '已生成一张独立的画风候选。', review: '提案待选' });
+      return result;
+    } catch (error) {
+      if (active.current !== current || current.stopped) {
+        update({ error: '已停止。' });
+        check();
+      }
+      update({ error: reason(error) });
+      throw error;
+    } finally {
+      if (active.current === current) {
+        active.current = null;
+        setPhase('');
+      }
+    }
   }
 
   useEffect(() => () => {
@@ -229,5 +270,5 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
   }
 
   return { connection, connectionError, connect, models, model, setModel, effort, defaultEffort, efforts, setEffort,
-    turns, historyError, draft, setDraft, phase, send, stop, reset, conversationId, markReview };
+    turns, historyError, draft, setDraft, phase, send, drawStyle, stop, reset, conversationId, markReview };
 }

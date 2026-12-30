@@ -29,7 +29,7 @@ export interface CodexTurn {
 interface Progress { requestId: string; phase: 'connecting' | 'thinking' | 'generating' }
 interface Reply { reply: string; proposal: unknown }
 
-function dataUrl(blob: Blob): Promise<string> {
+export function dataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('无法编码画布快照。'));
@@ -74,6 +74,18 @@ export function askCodex(request: Awaited<ReturnType<typeof codexSnapshot>> & {
 
 export function generateSketch(request: { requestId: string; model: string; message: string; sketch: string }) {
   return invoke<ArrayBuffer>('codex_generate_sketch', { request });
+}
+
+export interface StyleImageInput { direction: string; source?: string; references: string[] }
+
+export async function generateStyle(request: StyleImageInput & { requestId: string; model: string; effort?: string }) {
+  const result = await invoke<ArrayBuffer>('codex_generate_style', { request });
+  if (result.byteLength < 28) throw new Error('Codex 返回的画风图片无效。');
+  const recipeLength = new DataView(result).getUint32(0);
+  if (recipeLength > 6400 || recipeLength + 28 > result.byteLength) throw new Error('Codex 返回的画风描述无效。');
+  const recipe = new TextDecoder().decode(new Uint8Array(result, 4, recipeLength));
+  const image = new Blob([new Uint8Array(result, 4 + recipeLength)], { type: 'image/png' });
+  return { recipe, image };
 }
 
 export function stopCodex(requestId: string) {

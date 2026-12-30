@@ -41,6 +41,7 @@ export type Layer = ClipTarget | AdjustmentLayer;
 export interface PaintDocument {
   id: string;
   projectId: string;
+  artworkRevision?: string;
   name: string;
   frame: Rect;
   layers: Layer[];

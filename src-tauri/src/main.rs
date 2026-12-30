@@ -176,6 +176,7 @@ fn main() {
             codex::codex_models,
             codex::codex_chat,
             codex::sketch::codex_generate_sketch,
+            codex::sketch::codex_generate_style,
             codex::codex_cancel,
             codex::codex_forget,
             local_repair::local_repair_status,

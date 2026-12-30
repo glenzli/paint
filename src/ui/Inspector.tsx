@@ -1,6 +1,6 @@
 import { useCallback, type ReactNode } from 'react';
 import { ArrowDown, ArrowUp, ChevronDown, Copy, FlipHorizontal2, FlipVertical2, FolderInput, FolderOutput, FolderPlus, ImagePlus, Layers3,
-  Link2, Paintbrush, Plus, SlidersHorizontal, Sparkles, SquareDashed, Trash2 } from 'lucide-react';
+  Link2, Paintbrush, Palette, Plus, SlidersHorizontal, Sparkles, SquareDashed, Trash2 } from 'lucide-react';
 import { type BrushPreferences } from '../editor/brush-library';
 import { type AdjustmentType } from '../editor/adjustments';
 import { blendModes } from '../editor/blend';
@@ -17,6 +17,8 @@ import { SavedSelectionsPanel } from './SavedSelections';
 import { TextInspector } from './TextInspector';
 import { TransformControls } from './TransformControls';
 import { isRetouch, type Tool } from './tools';
+
+export type InspectorTab = 'edit' | 'collaboration' | 'style';
 
 interface Props {
   snapshot: EditorSnapshot;
@@ -44,9 +46,10 @@ interface Props {
   remove: () => void;
   moveLayer: (direction: number) => void;
   busy: boolean;
-  tab: 'edit' | 'collaboration';
-  setTab: (tab: 'edit' | 'collaboration') => void;
+  tab: InspectorTab;
+  setTab: (tab: InspectorTab) => void;
   collaboration: ReactNode;
+  stylePanel: ReactNode;
   repairPanel: ReactNode;
   subjectPanel: ReactNode;
   proposalPanel: ReactNode;
@@ -56,7 +59,7 @@ export function Inspector(props: Props) {
   const { snapshot, editor, layer, location, selection, loadMask, editLayerMask, editingMask, tool, brushPreferences, setBrushPreferences, addRaster,
     addAdjustment, addLocalAdjustment, addGroup, clipLayer, toggleClipping, transferLayer,
     importLookup, placeImage, autoLevels, duplicate, remove, moveLayer, busy, tab, setTab,
-    collaboration, repairPanel, subjectPanel, proposalPanel } = props;
+    collaboration, stylePanel, repairPanel, subjectPanel, proposalPanel } = props;
   const parentLocked = location?.parents.some(item => item.locked) ?? false;
   const locked = parentLocked || Boolean(layer?.locked);
   const editable = parentLocked && layer ? { ...layer, locked: true } : layer;
@@ -70,10 +73,11 @@ export function Inspector(props: Props) {
     <div className="inspector-tabs" role="group" aria-label="面板">
       <button type="button" aria-pressed={tab === 'edit'} onClick={() => setTab('edit')}><SlidersHorizontal size={15} />属性</button>
       <button type="button" aria-pressed={tab === 'collaboration'} onClick={() => setTab('collaboration')}><Sparkles size={15} />Codex</button>
+      <button type="button" aria-pressed={tab === 'style'} onClick={() => setTab('style')}><Palette size={15} />画风</button>
     </div>
-    <fieldset className={'panel-fields' + (tab === 'collaboration' ? ' codex-fields' : '')} disabled={busy}>
+    <fieldset className={'panel-fields' + (tab !== 'edit' ? ' codex-fields' : '')} disabled={busy}>
       <div className="inspector-properties">
-        {tab === 'collaboration' ? collaboration : tool === 'repair' ? repairPanel : tool === 'subject' ? subjectPanel
+        {tab === 'style' ? stylePanel : tab === 'collaboration' ? collaboration : tool === 'repair' ? repairPanel : tool === 'subject' ? subjectPanel
           : editable?.kind === 'adjustment' && !isRetouch(tool) ? <AdjustmentInspector key={editable.id} layer={editable} editor={editor} autoLevels={autoLevels} importLookup={importLookup} />
           : editable?.kind === 'text' && !isRetouch(tool) ? <TextInspector key={editable.id} layer={editable} editor={editor} focus={tool === 'text'} />
           : editable?.kind === 'group' && !isRetouch(tool) ? <section className="inspector-block">

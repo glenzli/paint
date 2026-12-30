@@ -18,7 +18,7 @@ import { intersection, pixelRect, type Point } from '../editor/geometry';
 import { appendClips, changeLayer, clipRecipient, cloneLayer, findLayer, isAdjustment, listLayers, replaceStack } from '../editor/layers';
 import { repairCropMatches } from '../editor/local-repair';
 import { clipMask, invertMask, type Mask, type MaskMode } from '../editor/mask';
-import { adoptPlanLayers, appliedPlanLayers, previewPlan, sameFrame, type RepairSource, type SavedPlan } from '../editor/plans';
+import { adoptPlanLayers, appliedPlanLayers, MAX_PLANS, previewPlan, sameFrame, styleSourceStale, type RepairSource, type SavedPlan } from '../editor/plans';
 import { MAX_PSB_BYTES } from '../editor/photoshop-wide-export';
 import { decodeProject, encodeProject, MAX_FILE_BYTES, MAX_PROJECT_BYTES } from '../editor/project';
 import { appliesTo, readProposal, type Proposal } from '../editor/proposal';
@@ -27,19 +27,23 @@ import { loadP3Source, loadSource } from '../editor/raster';
 import { analyzeLevels, exportImage, exportP3Pixels, exportSelection, selectionRegion } from '../editor/renderer';
 import { retouchLayer, type RetouchMode } from '../editor/retouch';
 import { EditorStore } from '../editor/store';
+import { styleStrengths, type StyleProfile } from '../editor/style-library';
+import { prepareStyleTransfer, styleProposal, type StyleTransferOptions } from '../editor/style-transfer';
 import { defaultTextStyle } from '../editor/text';
 import { is16BitPng, P3_16, workingHex } from '../editor/wide-color';
 import { CanvasStage, type ZoomRequest } from './CanvasStage';
 import { CodexDock } from './CodexDock';
 import { ColorPanel } from './ColorPanel';
 import { Action, IconButton } from './Controls';
-import { Inspector } from './Inspector';
+import { Inspector, type InspectorTab } from './Inspector';
 import { LocalRepairPanel } from './LocalRepairPanel';
 import { ProposalPanel } from './ProposalReview';
+import { StyleStudio } from './StyleStudio';
 import { SubjectSelectionPanel } from './SubjectSelectionPanel';
 import { hasBrushSize, isRetouch, isSelectionTool, textInput, tools, type Tool } from './tools';
 import { useCodex } from './useCodex';
 import { useLocalRepair } from './useLocalRepair';
+import { useStyleStudio } from './useStyleStudio';
 import { useSubjectSelection } from './useSubjectSelection';
 
 const native = isTauri();
@@ -124,7 +128,7 @@ export function App() {
   const [transfer, setTransfer] = useState('');
   const [gesture, setGesture] = useState(false);
   const [newDialog, setNewDialog] = useState(false);
-  const [tab, setTab] = useState<'edit' | 'collaboration'>(native ? 'collaboration' : 'edit');
+  const [tab, setTab] = useState<InspectorTab>(native ? 'collaboration' : 'edit');
   const [activeReview, setActiveReview] = useState<string | null>(null);
   const [desktopColor, setDesktopColor] = useState(false);
   const [showPrintProof, setShowPrintProof] = useState(false);
@@ -146,7 +150,8 @@ export function App() {
   const pending = plans.find(plan => plan.id === activeReview);
   const applied = useMemo(() => appliedPlanLayers(doc.layers, pending), [doc.layers, pending]);
   const display = useMemo(() => previewPlan(doc, pending), [doc, pending]);
-  const codex = useCodex(doc, tab === 'collaboration', receiveProposal);
+  const codex = useCodex(doc, tab !== 'edit', receiveProposal);
+  const styleStudio = useStyleStudio(tab === 'style', codex);
   const repair = useLocalRepair(editor, doc.id, native, tool === 'repair' || tool === 'subject', receiveProposal, setMessage);
   const subject = useSubjectSelection(editor, doc.id, tool === 'subject', Boolean(native && repair.status?.hasCredential
     && repair.status.offersSubjectSelection && !repair.checking), mask => {
@@ -156,17 +161,20 @@ export function App() {
   });
 
   function receiveProposal(proposal: Proposal, turnId?: string, repairSource?: RepairSource) {
-    if (!appliesTo(proposal, editor.getSnapshot().doc)) throw new Error('画布范围已更新，请基于当前画布重新生成。');
-    const { name, frame, layers, activeLayerId, selection } = proposal;
+    const currentDocument = editor.getSnapshot().doc;
+    if (!appliesTo(proposal, currentDocument)) throw new Error('画布范围已更新，请基于当前画布重新生成。');
+    const { name, frame, layers, activeLayerId, selection, styleSource } = proposal;
     const id = newId();
     editor.editPlans(current => {
       const names = new Set(current.map(plan => plan.name));
       let title = name;
       for (let suffix = 2; names.has(title); suffix++) title = `${name} ${suffix}`;
       return [...current, { id, name: title, frame, layers, selected: layers.map(layer => layer.id), adopted: [],
-        activeLayerId, selection, turnId, repairSource }];
+        activeLayerId, selection, turnId, repairSource, styleSource }];
     });
-    if (!gestureRef.current) choosePlan(id);
+    if (styleSource && styleSource !== currentDocument.artworkRevision) {
+      setMessage('已保留画风候选供对照。画布已有新编辑，采纳前请重新生成。');
+    } else if (!gestureRef.current) choosePlan(id);
   }
 
   useEffect(() => {
@@ -763,9 +771,13 @@ export function App() {
           adopted = { ...adopted, layers: changeLayer(adopted.layers, normalized.id, () => normalized) };
         }
       }
+      const latest = editor.getSnapshot();
+      if (latest.doc.id !== current.doc.id || latest.version !== current.version || latest.planVersion !== current.planVersion) {
+        throw new Error('画布或方案列表已更新，请重新核对后采纳。');
+      }
       const brushLayer = layers.find(item => item.kind === 'raster' && item.visible && !item.locked);
       const selected = brushLayer?.id ?? (layer?.kind === 'raster' && !parentLocked && !parentHidden && layer.visible && !layer.locked ? layer.id : undefined);
-      editor.edit(plan.repairSource ? '采纳本地修复' : '采纳协作方案', () => adopted,
+      editor.edit(plan.repairSource ? '采纳本地修复' : plan.styleSource ? '采纳画风候选' : '采纳协作方案', () => adopted,
         target ? layers.at(-1)?.id : primary ?? selected ?? layers.at(-1)?.id);
       const receipt = '已采纳 ' + layers.map(item => item.name).join('、') + (target ? ' · 剪贴到 ' + target.name : '');
       const saved = result.doc.plans?.find(item => item.id === plan.id);
@@ -851,6 +863,22 @@ export function App() {
     if (task.current || gesture) return;
     editor.commitPreview();
     void codex.send(message, editor.getSnapshot(), selection, brushPreferences, mode);
+  }
+
+  async function transferStyle(profile: StyleProfile, options: StyleTransferOptions) {
+    if (starting || task.current || gestureRef.current) throw new Error('请先完成当前的画布操作。');
+    editor.commitPreview();
+    const base = editor.getSnapshot().doc;
+    if ((base.plans?.length ?? 0) >= MAX_PLANS) throw new Error('方案列表已满，请先删除一套再生成。');
+    const scope = selection ? clipMask(selection, base.frame) : null;
+    if (selection && !scope) throw new Error('画风选区与画布不相交。');
+    const area = scope ? `选区 · ${Math.round(scope.width)} × ${Math.round(scope.height)} px` : '整个画布';
+    const user = `${profile.name} · ${styleStrengths[options.strength].label}${options.note.trim() ? '\n' + options.note.trim() : ''}`;
+    await codex.drawStyle(() => prepareStyleTransfer(base, scope, profile, options), async (generated, id, check) => {
+      const proposal = await styleProposal(generated.image, base, scope, '画风 · ' + profile.name);
+      check();
+      receiveProposal(proposal, id);
+    }, { user, scope: `转画风 · ${area}` });
   }
 
   useEffect(() => {
@@ -939,6 +967,7 @@ export function App() {
   } : undefined;
   const proposalPanel = plans.length > 0 && <ProposalPanel active={pending} plans={plans} applied={applied}
     fits={Boolean(pending && sameFrame(pending.frame, doc.frame))} busy={disabled}
+    stale={pending && styleSourceStale(doc, pending)}
     clip={clipOption} unavailableTarget={Boolean(pending?.clipTargetId && !pinnedClip)}
     choose={choosePlan} toggle={toggleLayer} accept={acceptProposal} discard={discardProposal}
     loadSelection={pending?.selection && (() => setSelection(pending.selection!))} />;
@@ -1051,6 +1080,8 @@ export function App() {
         duplicate={duplicate} remove={remove} moveLayer={moveLayer} busy={disabled}
         tab={tab} setTab={setTab} proposalPanel={proposalPanel} repairPanel={<LocalRepairPanel repair={repair} selection={selection} proposalPanel={proposalPanel} />}
         subjectPanel={<SubjectSelectionPanel connection={repair} subject={subject} />}
+        stylePanel={<StyleStudio codex={codex} studio={styleStudio} selection={selection} busy={disabled}
+          proposalPanel={proposalPanel} transfer={transferStyle} />}
         collaboration={<CodexDock key={codex.conversationId} codex={codex} selection={selection} busy={disabled}
           submitMessage={submitMessage} reviewId={pending?.id} previewing={display !== doc} plans={plans} choosePlan={choosePlan}
           proposalPanel={proposalPanel} readProposal={openProposal}

@@ -16,9 +16,10 @@ interface Props {
   loadSelection?: () => void;
   clip?: { name: string; checked: boolean; change: () => void };
   unavailableTarget?: boolean;
+  stale?: boolean;
 }
 
-export function ProposalPanel({ active, plans, applied, fits, busy, choose, toggle, accept, discard, loadSelection, clip, unavailableTarget }: Props) {
+export function ProposalPanel({ active, plans, applied, fits, busy, choose, toggle, accept, discard, loadSelection, clip, unavailableTarget, stale }: Props) {
   const [deleteId, setDeleteId] = useState<string>();
   const selected = active?.selected.filter(id => !applied.has(id)).length ?? 0;
   return <section className="codex-review" aria-label="AI 方案">
@@ -30,6 +31,7 @@ export function ProposalPanel({ active, plans, applied, fits, busy, choose, togg
     {active && <>
       <div className="section-heading"><h2>{active.name}</h2><span className="secondary">待采纳 {selected} 层</span></div>
       {!fits && <p className="secondary">画布范围已改变。恢复原范围后可继续预览。</p>}
+      {fits && stale && selected > 0 && <p className="secondary" role="status">画布已有新编辑。请基于当前画布重新生成，以保留后续笔画。</p>}
       {clip && <label className="proposal-clip"><input type="checkbox" checked={clip.checked} onChange={clip.change} disabled={busy || !fits} />
         剪贴到 {clip.name}</label>}
       {fits && unavailableTarget && <p className="secondary">目标图层不可用。取消剪贴后可预览整幅画布。</p>}
@@ -45,7 +47,7 @@ export function ProposalPanel({ active, plans, applied, fits, busy, choose, togg
         })}
       </div>
       <div className="inline-actions">
-        <Action primary onClick={accept} disabled={busy || !fits || !selected || unavailableTarget}>采纳所选</Action>
+        <Action primary onClick={accept} disabled={busy || !fits || !selected || unavailableTarget || stale}>采纳所选</Action>
         <Action onClick={() => choose(null)} disabled={busy}>返回画布</Action>
         {loadSelection && <Action onClick={loadSelection} disabled={busy || !fits}>载入方案选区</Action>}
       </div>

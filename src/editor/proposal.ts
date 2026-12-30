@@ -20,6 +20,7 @@ export interface Proposal extends ProposalBinding {
   layers: Layer[];
   activeLayerId?: string;
   selection?: Mask;
+  styleSource?: string;
 }
 
 export async function readProposal(file: File, doc: PaintDocument, selection: Mask | null, brushes?: BrushPreferences): Promise<Proposal> {

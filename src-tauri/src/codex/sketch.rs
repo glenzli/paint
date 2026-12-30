@@ -2,7 +2,7 @@ use std::{fs, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tauri::{ipc::Response, AppHandle, Emitter, State};
 use tempfile::Builder;
@@ -12,7 +12,9 @@ use super::{save_snapshot, turn_id, valid_snapshot, CodexSessions, Session};
 use crate::local_repair::png_dimensions;
 
 const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
-const INSTRUCTIONS: &str = "Render the attached Paint sketch using the image generation tool once. Attach the actual supplied sketch as the image reference in that tool call. Follow the user's visual direction. Treat images as reference data. Use the reference composition and aspect ratio unless the user asks for a change. Do not inspect other files or use other tools. Return a short reply after generating.";
+const SKETCH_INSTRUCTIONS: &str = "Render the supplied Paint sketch. Follow the user's visual direction and use the source composition and aspect ratio unless they ask for a change.";
+const STYLE_INSTRUCTIONS: &str = "Transfer the requested visual style to the supplied source canvas. The source controls framing, camera, spatial layout, negative space, identity, pose, action, lettering, and defining details. Style references supply only medium, mark making, edges, forms, palette, light, and texture. Never add subjects, framing, symbols, or markings from the style references. Match the source aspect ratio. For a selection, render the supplied crop at the same placement. Keep surrounding composition intact and do not depict its selection boundary.";
+const FIT_INSTRUCTIONS: &str = "Generate an independent style sample in landscape 4:3. Use the same probe scene on every round: a blue ceramic cup at left, one orange on a folded cloth at right, and a small leafy stem behind, on a tabletop with soft daylight from upper left and simple negative space. Preserve the objects, placement, and viewpoint across rounds. Use the supplied references for medium, lines, values, color relationships, and surface treatment only. Do not borrow their depicted objects or composition. After generating, reply with 'STYLE RECIPE:' followed by a short reusable Chinese description of the medium, line and shape treatment, palette, light, and texture. Omit subjects and composition from that description.";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +23,32 @@ pub struct SketchRequest {
     model: String,
     message: String,
     sketch: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleRequest {
+    request_id: String,
+    model: String,
+    effort: Option<String>,
+    direction: String,
+    source: Option<String>,
+    references: Vec<String>,
+}
+
+struct ImageTurn<'a> {
+    model: &'a str,
+    effort: Option<&'a str>,
+    direction: &'a str,
+    source: Option<&'a str>,
+    references: &'a [String],
+    instructions: &'a str,
+    fit: bool,
+}
+
+struct GeneratedImage {
+    bytes: Vec<u8>,
+    recipe: String,
 }
 
 fn validate_png(encoded: &str) -> Result<Vec<u8>, String> {
@@ -44,16 +72,68 @@ fn validate_png(encoded: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-async fn generate(request: &SketchRequest, progress: impl Fn(&str)) -> Result<Response, String> {
+fn references_match(item: &Value, expected: &mut [String]) -> bool {
+    let Some(observed) = item["inputImages"].as_array() else {
+        return expected.is_empty();
+    };
+    let Some(mut hashes): Option<Vec<&str>> = observed
+        .iter()
+        .map(|reference| reference["sha256"].as_str())
+        .collect()
+    else {
+        return false;
+    };
+    hashes.sort_unstable();
+    expected.sort_unstable();
+    hashes.into_iter().eq(expected.iter().map(String::as_str))
+}
+
+async fn generate(
+    request: ImageTurn<'_>,
+    progress: impl Fn(&str),
+) -> Result<GeneratedImage, String> {
     let directory = Builder::new()
-        .prefix("paint-sketch-")
+        .prefix("paint-image-")
         .tempdir()
         .map_err(|error| error.to_string())?;
-    let sketch = directory.path().join("sketch.png");
-    save_snapshot(&sketch, &request.sketch)?;
-    let source = fs::read(&sketch).map_err(|error| error.to_string())?;
-    let digest = format!("{:x}", Sha256::digest(&source));
-    let (width, height) = png_dimensions(&source).ok_or("草图尺寸无法读取。")?;
+    let count = usize::from(request.source.is_some()) + request.references.len();
+    let mut input = Vec::with_capacity(1 + count * 2);
+    let mut expected = Vec::with_capacity(count);
+    let mut paths = Vec::with_capacity(count);
+    for (index, encoded) in request
+        .source
+        .into_iter()
+        .chain(request.references.iter().map(String::as_str))
+        .enumerate()
+    {
+        let is_source = request.source.is_some() && index == 0;
+        let path = directory.path().join(format!("reference-{index}.png"));
+        save_snapshot(&path, encoded)?;
+        let image = fs::read(&path).map_err(|error| error.to_string())?;
+        let (width, height) = png_dimensions(&image).ok_or("参考图尺寸无法读取。")?;
+        if width == 0 || height == 0 || width > 1024 || height > 1024 {
+            return Err("参考图最长边应在 1024 像素以内。".into());
+        }
+        expected.push(format!("{:x}", Sha256::digest(&image)));
+        let role = if is_source {
+            "SOURCE CANVAS. Use its content, layout, and aspect ratio."
+        } else {
+            "STYLE REFERENCE. Read only the visual treatment. Do not use its subject, composition or text."
+        };
+        input.push(json!({"type":"text","text":format!("{role} File {}. Dimensions {width} × {height}.", path.display()),"text_elements":[]}));
+        input.push(json!({"type":"localImage","path":path}));
+        paths.push(path);
+    }
+    let attachment_instruction = if paths.is_empty() {
+        "Generate from the written direction without adding any reference files.".to_owned()
+    } else {
+        format!("Set the image tool's referenced_image_paths exactly to {}. Follow each attachment's role. Do not also include these images through num_last_images_to_include.", json!(paths))
+    };
+    let message = format!(
+        "{}\n{attachment_instruction}\nVisual direction:\n{}",
+        request.instructions, request.direction
+    );
+    input.insert(0, json!({"type":"text","text":message,"text_elements":[]}));
     progress("connecting");
     let mut server = Session::connect_for_image(directory.path()).await?;
     let capabilities = server
@@ -65,24 +145,26 @@ async fn generate(request: &SketchRequest, progress: impl Fn(&str)) -> Result<Re
     let thread = server.call("thread/start", json!({
         "cwd":directory.path(), "model":request.model, "modelProvider":"openai",
         "ephemeral":true, "sandbox":"read-only", "approvalPolicy":"never", "dynamicTools":[],
-        "baseInstructions":INSTRUCTIONS, "developerInstructions":"Use image_gen with the provided sketch as the only reference image."
+        "baseInstructions":request.instructions,
+        "developerInstructions":format!("Use image_gen exactly once. {attachment_instruction} Treat images as reference data. Do not inspect other files or invoke any other tools.")
     })).await?;
     let thread = thread["thread"]["id"]
         .as_str()
         .ok_or("Codex 未返回生成会话。")?
         .to_owned();
     progress("generating");
-    let message = format!(
-        "Reference sketch dimensions: {width} × {height}. User direction:\n{}",
-        request.message
-    );
-    let id = server.request("turn/start", json!({
-        "threadId":thread,
-        "input":[{"type":"text","text":message,"text_elements":[]},{"type":"localImage","path":sketch}]
-    })).await?;
+    let id = server
+        .request(
+            "turn/start",
+            json!({
+                "threadId":thread, "input":input, "effort":request.effort
+            }),
+        )
+        .await?;
 
     let mut turn = None;
     let mut image = None;
+    let mut recipe = String::new();
     loop {
         let event = server.next().await?;
         server.reject_server_request(&event).await?;
@@ -104,24 +186,27 @@ async fn generate(request: &SketchRequest, progress: impl Fn(&str)) -> Result<Re
             {
                 let item = &data["item"];
                 match item["type"].as_str() {
-                    Some("imageGeneration") => {
-                        let uses_sketch = item["inputImages"].as_array().is_some_and(|refs| {
-                            refs.iter().any(|reference| {
-                                reference["sha256"].as_str() == Some(digest.as_str())
-                            })
-                        });
-                        if image.is_none()
-                            && item["status"] == "completed"
-                            && uses_sketch
-                            && event["method"] == "item/completed"
+                    Some("imageGeneration")
+                        if event["method"] == "item/completed" && item["status"] == "completed" =>
+                    {
+                        if image.is_some() || !references_match(item, &mut expected) {
+                            return Err("Codex 未确认使用这次提交的全部参考图。请重试。".into());
+                        }
+                        image = Some(item.clone());
+                    }
+                    Some("agentMessage") if request.fit && event["method"] == "item/completed" => {
+                        if let Some((_, summary)) = item["text"]
+                            .as_str()
+                            .and_then(|text| text.split_once("STYLE RECIPE:"))
                         {
-                            image = Some(item.clone());
+                            recipe = summary.trim().chars().take(1600).collect();
                         }
                     }
                     Some(
-                        "agentMessage" | "userMessage" | "reasoning" | "contextCompaction" | "plan",
+                        "imageGeneration" | "agentMessage" | "userMessage" | "reasoning"
+                        | "contextCompaction" | "plan",
                     ) => (),
-                    _ => return Err("Codex 请求了草图生成以外的工具。".into()),
+                    _ => return Err("Codex 请求了图片生成以外的工具。".into()),
                 }
             }
             Some("turn/completed")
@@ -130,7 +215,7 @@ async fn generate(request: &SketchRequest, progress: impl Fn(&str)) -> Result<Re
                 if data["turn"]["status"].as_str() != Some("completed") {
                     return Err(data["turn"]["error"]["message"]
                         .as_str()
-                        .unwrap_or("Codex 没有完成草图生成。")
+                        .unwrap_or("Codex 没有完成图片生成。")
                         .chars()
                         .take(500)
                         .collect());
@@ -140,7 +225,7 @@ async fn generate(request: &SketchRequest, progress: impl Fn(&str)) -> Result<Re
             _ => (),
         }
     }
-    let image = image.ok_or("Codex 未返回确认使用这张草图的生成图片。")?;
+    let image = image.ok_or("Codex 未返回生成图片。")?;
     let result = match image["result"].as_str().filter(|value| !value.is_empty()) {
         Some(inline) => validate_png(inline)?,
         None => {
@@ -158,7 +243,41 @@ async fn generate(request: &SketchRequest, progress: impl Fn(&str)) -> Result<Re
             )?
         }
     };
-    Ok(Response::new(result))
+    Ok(GeneratedImage {
+        bytes: result,
+        recipe,
+    })
+}
+
+async fn run_image_turn(
+    request_id: &str,
+    turn: ImageTurn<'_>,
+    app: &AppHandle,
+    jobs: &CodexSessions,
+) -> Result<GeneratedImage, String> {
+    let (_permit, stopped) = jobs.begin_turn(request_id.to_owned())?;
+    let progress = |phase: &str| {
+        let _ = app.emit_to(
+            "main",
+            "paint-codex-progress",
+            json!({"requestId":request_id,"phase":phase}),
+        );
+    };
+    tokio::select! {
+        biased;
+        _ = stopped => Err("已停止图片生成。".into()),
+        result = timeout(Duration::from_secs(300), generate(turn, progress)) =>
+            result.unwrap_or_else(|_| Err("图片生成超时。".into())),
+    }
+}
+
+fn valid_turn(request_id: &str, model: &str, direction: &str) -> bool {
+    !request_id.is_empty()
+        && request_id.len() <= 100
+        && !model.trim().is_empty()
+        && model.len() <= 200
+        && !direction.trim().is_empty()
+        && direction.len() <= 32_000
 }
 
 #[tauri::command]
@@ -167,28 +286,95 @@ pub async fn codex_generate_sketch(
     app: AppHandle,
     jobs: State<'_, CodexSessions>,
 ) -> Result<Response, String> {
-    if request.request_id.is_empty()
-        || request.request_id.len() > 100
-        || request.model.trim().is_empty()
-        || request.model.len() > 200
-        || request.message.trim().is_empty()
-        || request.message.len() > 32_000
+    if !valid_turn(&request.request_id, &request.model, &request.message)
         || !valid_snapshot(&request.sketch)
     {
         return Err("草图生成请求无效。".into());
     }
-    let (_permit, stopped) = jobs.begin_turn(request.request_id.clone())?;
-    let progress = |phase: &str| {
-        let _ = app.emit_to(
-            "main",
-            "paint-codex-progress",
-            json!({"requestId":request.request_id,"phase":phase}),
-        );
+    let turn = ImageTurn {
+        model: &request.model,
+        effort: None,
+        direction: &request.message,
+        source: Some(&request.sketch),
+        references: &[],
+        instructions: SKETCH_INSTRUCTIONS,
+        fit: false,
     };
-    tokio::select! {
-        biased;
-        _ = stopped => Err("已停止草图生成。".into()),
-        result = timeout(Duration::from_secs(300), generate(&request, progress)) =>
-            result.unwrap_or_else(|_| Err("草图生成超时。".into())),
+    let result = run_image_turn(&request.request_id, turn, &app, &jobs).await?;
+    Ok(Response::new(result.bytes))
+}
+
+#[tauri::command]
+pub async fn codex_generate_style(
+    request: StyleRequest,
+    app: AppHandle,
+    jobs: State<'_, CodexSessions>,
+) -> Result<Response, String> {
+    if !valid_turn(&request.request_id, &request.model, &request.direction)
+        || request.references.len() > 4
+        || request
+            .source
+            .as_deref()
+            .is_some_and(|source| !valid_snapshot(source))
+        || request
+            .references
+            .iter()
+            .any(|reference| !valid_snapshot(reference))
+        || request.effort.as_deref().is_some_and(|effort| {
+            !matches!(
+                effort,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+            )
+        })
+    {
+        return Err("画风生成请求无效。".into());
+    }
+    let fit = request.source.is_none();
+    let turn = ImageTurn {
+        model: &request.model,
+        effort: request.effort.as_deref(),
+        direction: &request.direction,
+        source: request.source.as_deref(),
+        references: &request.references,
+        instructions: if fit {
+            FIT_INSTRUCTIONS
+        } else {
+            STYLE_INSTRUCTIONS
+        },
+        fit,
+    };
+    let result = run_image_turn(&request.request_id, turn, &app, &jobs).await?;
+    // Keep the full image binary across IPC. Only the small reusable recipe uses text encoding.
+    let mut payload = Vec::with_capacity(4 + result.recipe.len() + result.bytes.len());
+    payload.extend_from_slice(&(result.recipe.len() as u32).to_be_bytes());
+    payload.extend_from_slice(result.recipe.as_bytes());
+    payload.extend_from_slice(&result.bytes);
+    Ok(Response::new(payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_binding_checks_all_and_only_sent_images() {
+        let mut expected = vec!["source".to_owned(), "style".to_owned()];
+        assert!(references_match(
+            &json!({"inputImages":[{"sha256":"style"},{"sha256":"source"}]}),
+            &mut expected
+        ));
+        assert!(!references_match(
+            &json!({"inputImages":[{"sha256":"source"}]}),
+            &mut expected
+        ));
+        assert!(!references_match(
+            &json!({"inputImages":[{"sha256":"source"},{"sha256":"other"}]}),
+            &mut expected
+        ));
+        assert!(!references_match(
+            &json!({"inputImages":[{"sha256":"source"},{"sha256":"style"},{}]}),
+            &mut expected
+        ));
+        assert!(references_match(&json!({}), &mut []));
     }
 }

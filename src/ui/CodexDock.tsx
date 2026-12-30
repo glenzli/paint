@@ -70,7 +70,7 @@ function CodexModelOptions({ codex, name }: { codex: Props['codex']; name: strin
   </div>;
 }
 
-function CodexModelMenu({ codex }: { codex: Props['codex'] }) {
+export function CodexModelMenu({ codex }: { codex: Props['codex'] }) {
   const option = codex.models.find(model => model.model === codex.model);
   if (!option) return null;
   const selectedLabel = effortLabel(codex.effort);

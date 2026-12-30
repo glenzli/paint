@@ -193,10 +193,11 @@ async function encodeSnapshot(doc: PaintDocument) {
   const printSetup = doc.printSetup && { ...doc.printSetup, profile: doc.printSetup.profile && {
     name: doc.printSetup.profile.name, data: add(doc.printSetup.profile.data),
   } };
-  const version = hasWideMask ? 12 : doc.workingSpace === P3_16 || hasWidePixels ? 11
+  const hasStylePlans = plans.some(plan => plan.styleSource);
+  const version = hasStylePlans ? 13 : hasWideMask ? 12 : doc.workingSpace === P3_16 || hasWidePixels ? 11
     : printSetup ? 10 : hasGroupOrTextMask || selections ? 9 : plans.length ? 8 : hasLayerTree ? 7 : 6;
   const manifest = new TextEncoder().encode(JSON.stringify({ version, projectId: doc.projectId, name: doc.name,
-    frame: doc.frame, layers, plans: plans.length ? plans : undefined,
+    frame: doc.frame, layers, plans: plans.length ? plans : undefined, artworkRevision: hasStylePlans ? fileText(doc.artworkRevision) : undefined,
     selections: savedSelections, printSetup,
     workingSpace: version >= 11 ? doc.workingSpace ?? 'srgb-8' : undefined }));
   if (manifest.length > MAX_MANIFEST || size + manifest.length + 8 > MAX_PROJECT_BYTES) {
@@ -291,13 +292,14 @@ export async function decodeProject(sourceFile: ProjectSource): Promise<PaintDoc
   const manifestBytes = await (await sourceFile.slice(8, assetsStart)).arrayBuffer();
   const manifest = dictionary(JSON.parse(new TextDecoder().decode(manifestBytes)));
   const fileVersion = manifest.version;
-  if (typeof fileVersion !== 'number' || !Number.isInteger(fileVersion) || fileVersion < 1 || fileVersion > 12) {
+  if (typeof fileVersion !== 'number' || !Number.isInteger(fileVersion) || fileVersion < 1 || fileVersion > 13) {
     throw new Error('此项目版本暂不支持。');
   }
   const version = fileVersion;
   if (version >= 11 && manifest.workingSpace !== P3_16 && manifest.workingSpace !== 'srgb-8') throw new Error('项目的色彩工作空间无效。');
   const workingSpace = version >= 11 && manifest.workingSpace === P3_16 ? P3_16 : undefined;
   const projectId = await projectIdentity(manifest.projectId, version, manifestBytes);
+  const artworkRevision = version >= 13 ? fileText(manifest.artworkRevision) : undefined;
   const frame = rectFrom(manifest.frame);
 
   function readAsset(value: unknown, expectedType?: string) {
@@ -463,6 +465,7 @@ export async function decodeProject(sourceFile: ProjectSource): Promise<PaintDoc
       }
       plans.push({ id: fileText(data.id), name: fileText(data.name), frame: rectFrom(data.frame), layers: await decodeStack(data.layers, 0),
         selected: data.selected.map(fileText), activeLayerId: optionalId(data.activeLayerId), turnId: optionalId(data.turnId),
+        styleSource: version >= 13 ? optionalId(data.styleSource) : undefined,
         clipTargetId: optionalId(data.clipTargetId), repairSource, selection: data.selection != null ? await readMask(data.selection) ?? undefined : undefined,
         adopted: data.adopted.map(value => {
           const record = dictionary(value);
@@ -489,5 +492,5 @@ export async function decodeProject(sourceFile: ProjectSource): Promise<PaintDoc
     const profile = stored && await readPrintProfile(fileText(stored.name), await readAsset(stored.data, iccAssetType).blob());
     printSetup = { intent: data.intent, paper: fileFlag(data.paper), profile };
   }
-  return { id: newId(), projectId, name: fileText(manifest.name), frame, layers, plans, selections, printSetup, workingSpace };
+  return { id: newId(), projectId, artworkRevision, name: fileText(manifest.name), frame, layers, plans, selections, printSetup, workingSpace };
 }

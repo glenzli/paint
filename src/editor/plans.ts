@@ -25,10 +25,15 @@ export interface SavedPlan {
   selection?: Mask;
   clipTargetId?: string;
   repairSource?: RepairSource;
+  styleSource?: string;
 }
 
 export function sameFrame(a: Rect, b: Rect) {
   return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
+export function styleSourceStale(doc: PaintDocument, plan: SavedPlan) {
+  return Boolean(plan.styleSource && plan.styleSource !== doc.artworkRevision);
 }
 
 export function checkPlans(layers: Layer[], plans: readonly SavedPlan[]) {
@@ -45,7 +50,10 @@ export function checkPlans(layers: Layer[], plans: readonly SavedPlan[]) {
     if (!plan.layers.length || plan.layers.length > MAX_PLAN_LAYERS
       || (plan.activeLayerId && !candidates.has(plan.activeLayerId))
       || new Set(plan.selected).size !== plan.selected.length || plan.selected.some(id => !candidates.has(id))
-      || (plan.clipTargetId && !plan.layers.every(isAdjustment))) throw new Error('方案图层清单无效。');
+      || (plan.clipTargetId && !plan.layers.every(isAdjustment))
+      || (plan.styleSource && (plan.repairSource || plan.layers.length !== 1 || plan.layers[0]?.kind !== 'raster'))) {
+      throw new Error('方案图层清单无效。');
+    }
     for (const { candidateId, layerId } of plan.adopted) {
       if (!candidates.has(candidateId) || adopted.has(candidateId) || adoptedIds.has(layerId)) throw new Error('方案采纳记录无效。');
       adopted.add(candidateId);
@@ -90,6 +98,7 @@ export function adoptPlanLayers(doc: PaintDocument, plan: SavedPlan) {
   if (!sameFrame(plan.frame, doc.frame)) throw new Error('画布范围已改变，请先恢复方案的原始画布范围。');
   const selected = selectedPlanLayers(doc, plan);
   if (!selected.length) return null;
+  if (styleSourceStale(doc, plan)) throw new Error('画布已有新编辑。请重新生成画风候选，以保留后续笔画。');
   const target = plan.clipTargetId ? clipRecipient(doc.layers, plan.clipTargetId) : null;
   if (plan.clipTargetId && !target) throw new Error('剪贴目标不可用。请取消剪贴或恢复目标图层。');
   const layers = selected.map(cloneLayer);

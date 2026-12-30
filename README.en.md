@@ -129,6 +129,14 @@ Codex and manual drawing share brush presets. Ask Codex to use the active brush 
       ]
     }
 
+## Transfer and fit art styles
+
+Open **Style** (画风) in the right-hand panel. Choose transparent watercolor, cel animation, ink with light washes, geometric abstraction, relief print, or a saved style. Set the strength, optionally preserve the subject's original colors, and add direction for this edit. The default asks Codex to preserve the composition, subject identity, action, and hand-drawn lines and details. Inspect the candidate to judge how closely it follows that direction.
+
+**Generate Style Candidate** (生成画风候选) uses Codex image generation on the accepted canvas. With a selection, Paint sends the cropped selection and masks the candidate to the actual selected pixels. Compare and accept the result as a separate layer in **AI Proposals**. Adjust the layer's opacity or mask, or undo its acceptance. If the artwork has changed since the request began, the candidate remains available for comparison. Generate again to incorporate the latest strokes.
+
+In **Fit Style** (拟合画风), add up to three references or describe a style in words. Each sample uses the same test scene. Give feedback for the next round, enlarge two samples to compare them, or reuse the description of a promising round. **Save This Style** (保存这轮画风) keeps that round's recipe, references, and sample in the local library for other canvases. Cancelled, failed, and interrupted trials can be retried with their original settings. The style library and trial history are local. Canvas candidates travel with `.paint` projects and recovery drafts. Projects containing style-transfer plans use format version 13 to preserve the acceptance guard.
+
 ## Development priorities
 
 Paint aims to support illustration, photo retouching, and image remixing in a single editable project, with AI contributions that can be revisited and revised. These workflows are the next priorities for testing on real work.
