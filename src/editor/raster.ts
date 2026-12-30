@@ -1,4 +1,5 @@
 import { intersection, union, type Rect } from './geometry';
+import { readFileAsset, type NativeFileAsset } from './file-stream';
 import { checkImageSize } from './image-size';
 import { p3ToSrgb, readP3Pixels, srgbToP3, U16_MAX } from './wide-color';
 
@@ -47,7 +48,7 @@ interface SourceBase {
 
 export interface CanvasImageSource extends SourceBase { kind: 'srgb'; image: HTMLCanvasElement }
 export type WideImageSource = Omit<SourceBase, 'blob'> & { kind: 'p3'; pixels: Uint16Array<ArrayBuffer> }
-  & ({ blob: Blob } | { blob?: undefined; encodeFile: () => Promise<Blob> });
+  & ({ blob: Blob; nativeAsset?: undefined } | { blob?: undefined; nativeAsset?: NativeFileAsset; encodeFile: () => Promise<Blob> });
 export type ImageSource = CanvasImageSource | WideImageSource;
 
 export async function loadSource(blob: Blob): Promise<CanvasImageSource> {
@@ -63,11 +64,11 @@ export async function loadSource(blob: Blob): Promise<CanvasImageSource> {
   return { kind: 'srgb', blob, width, height, image, thumbnail: preview.toDataURL() };
 }
 
-export async function loadP3Source(blob: Blob): Promise<WideImageSource> {
-  return p3Source(blob, await readP3Pixels(blob));
+export async function loadP3Source(file: Blob | NativeFileAsset): Promise<WideImageSource> {
+  return p3Source(file, await readP3Pixels(file));
 }
 
-export function p3Source(file: Blob | (() => Promise<Blob>),
+export function p3Source(file: Blob | NativeFileAsset | (() => Promise<Blob>),
   { width, height, pixels }: Pick<WideImageSource, 'width' | 'height' | 'pixels'>): WideImageSource {
   const scale = 64 / Math.max(width, height);
   const preview = makeCanvas(Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)));
@@ -87,6 +88,7 @@ export function p3Source(file: Blob | (() => Promise<Blob>),
   ctx.putImageData(thumb, 0, 0);
   const source = { kind: 'p3' as const, width, height, pixels, thumbnail: preview.toDataURL() };
   if (file instanceof Blob) return { ...source, blob: file };
+  if (typeof file !== 'function') return { ...source, nativeAsset: file, encodeFile: () => readFileAsset(file) };
 
   let encode: (() => Promise<Blob>) | undefined = file;
   let pending: Promise<Blob> | undefined;

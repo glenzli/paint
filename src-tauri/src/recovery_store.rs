@@ -43,6 +43,7 @@ pub(super) struct WriteReceipt {
     pub asset_bytes: usize,
     pub index_bytes: usize,
     pub new_assets: usize,
+    pub source_bytes: usize,
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -258,6 +259,8 @@ pub(super) struct Update {
     next: usize,
     active: Option<(NamedTempFile, usize)>,
     asset_bytes: usize,
+    source_bytes: usize,
+    copied_assets: usize,
 }
 
 impl Update {
@@ -299,11 +302,38 @@ impl Update {
             next: 0,
             active: None,
             asset_bytes: 0,
+            source_bytes: 0,
+            copied_assets: 0,
         })
     }
 
     pub fn missing(&self) -> &[usize] {
         &self.missing
+    }
+
+    pub fn copy_sources(
+        &mut self,
+        sources: &HashMap<usize, crate::read_stream::SnapshotRange>,
+    ) -> io::Result<()> {
+        let mut pending = Vec::new();
+        for index in self.missing.drain(..) {
+            let Some(source) = sources.get(&index) else {
+                pending.push(index);
+                continue;
+            };
+            let asset = &self.index.catalog.assets[index];
+            let mut file = Builder::new()
+                .prefix(TEMP_PREFIX)
+                .tempfile_in(&self.directory)?;
+            source.copy_to(file.as_file_mut())?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(asset_path(&self.directory, &asset.id))?;
+            self.asset_bytes += asset.size;
+            self.source_bytes += asset.size;
+            self.copied_assets += 1;
+        }
+        self.missing = pending;
+        Ok(())
     }
 
     pub fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -357,7 +387,8 @@ impl Update {
         Ok(WriteReceipt {
             asset_bytes: self.asset_bytes,
             index_bytes,
-            new_assets: self.missing.len(),
+            new_assets: self.missing.len() + self.copied_assets,
+            source_bytes: self.source_bytes,
         })
     }
 }

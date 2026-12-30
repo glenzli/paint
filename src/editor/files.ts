@@ -1,6 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { iccAssetType } from './color';
-import { blobByteSource, cancelFileStream, closeFileRead, fileByteSource, readFileStream, stagedFileStream, writeFileStream,
+import { blobByteSource, cancelFileStream, closeFileRead, fileByteSource, fileProjectSource, readFileStream, stagedFileStream, writeFileStream,
   type FileTicket, type ReadTicket } from './file-stream';
 import { MAX_PSB_BYTES } from './photoshop-wide-export';
 import { MAX_FILE_BYTES, MAX_PROJECT_BYTES } from './project';
@@ -67,10 +67,11 @@ export async function chooseDocument() {
   if (isTauri()) {
     const ticket = await invoke<ReadTicket | null>('open_file', { kind: 'document' });
     return ticket && { ...fileByteSource(ticket), name: ticket.name, file: () => readTicketFile(ticket),
-      close: () => closeFileRead(ticket).catch(() => undefined) };
+      project: fileProjectSource(ticket), snapshot: ticket.snapshot, close: () => closeFileRead(ticket).catch(() => undefined) };
   }
   const file = await chooseFile('document');
-  return file && { ...blobByteSource(file), name: file.name, file: async () => file, close: async () => undefined };
+  return file && { ...blobByteSource(file), name: file.name, file: async () => file,
+    project: file, snapshot: false, close: async () => undefined };
 }
 
 export async function saveFile(blob: Blob, name: string): Promise<string | null> {

@@ -1,4 +1,5 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { type NativeFileRange } from './file-stream';
 import { checkImageSize } from './image-size';
 
 export const P3_16 = 'display-p3-16' as const;
@@ -43,9 +44,11 @@ vec3 convertWorkingRgb(vec3 c, bool toP3) {
 }
 `;
 
-export async function readP3Pixels(file: Blob) {
+export async function readP3Pixels(file: Blob | NativeFileRange) {
   if (!isTauri()) throw new Error('Display P3 16 位原图解码需要 macOS 桌面版。');
-  const result = await invoke<ArrayBuffer>('decode_p3_image', await file.arrayBuffer());
+  const result = file instanceof Blob
+    ? await invoke<ArrayBuffer>('decode_p3_image', await file.arrayBuffer())
+    : await invoke<ArrayBuffer>('decode_p3_snapshot_range', { range: { fileId: file.fileId, offset: file.offset, size: file.size } });
   if (result.byteLength < 8) throw new Error('16 位像素数据不完整。');
   const header = new DataView(result);
   const width = header.getUint32(0, true);

@@ -58,17 +58,22 @@ async fn open_file(app: AppHandle, kind: String) -> Result<Option<read_stream::T
         };
         let path = path.into_path().map_err(|error| error.to_string())?;
         let name = path.file_name().ok_or("文件名无效")?.to_string_lossy().into_owned();
+        let project = kind == "document" && path.extension().is_some_and(|value| value.eq_ignore_ascii_case("paint"));
         let limit = if kind == "icc" {
             color::MAX_ICC_BYTES
         } else if kind == "document" && path.extension().is_some_and(|value| value.eq_ignore_ascii_case("psb")) {
             MAX_PSB_BYTES
-        } else if kind == "document" && path.extension().is_some_and(|value| value.eq_ignore_ascii_case("paint")) {
+        } else if project {
             MAX_PROJECT_BYTES
         } else {
             MAX_FILE_BYTES
         };
         let file = File::open(&path).map_err(|error| error.to_string())?;
-        read_stream::start(&app, file, name, limit).map(Some)
+        if project {
+            read_stream::start_project(&app, file, name, limit).map(Some)
+        } else {
+            read_stream::start(&app, file, name, limit).map(Some)
+        }
     })
     .await
     .map_err(|error| error.to_string())?
@@ -153,6 +158,7 @@ fn main() {
             color::prepare_color_proof,
             color::export_color_tiff,
             color::decode_p3_image,
+            color::decode_p3_snapshot_range,
             color::read_p3_pixels_chunk,
             color::close_p3_pixels,
             color::export_p3_image,

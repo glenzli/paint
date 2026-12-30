@@ -4,6 +4,7 @@ import { iccAssetType, readPrintProfile, type PrintSetup } from './color';
 import { cubeAssetType, unpackCube, type Cube } from './cube';
 import { type AdjustmentLayer, type GroupLayer, type Layer, type PaintDocument, type RasterLayer, type TextLayer,
   newId, retainDocument } from './document';
+import { readFileAsset, type FileAsset, type NativeFileAsset } from './file-stream';
 import { maxLayerScale, minLayerScale, type Placement, type Rect } from './geometry';
 import { checkLayerTree, MAX_LAYER_DEPTH, MAX_LAYERS } from './layers';
 import { MAX_SAVED_SELECTIONS, parseMask, type Mask, type MaskEdit, type MaskRaster, type MaskShape, type SavedSelection } from './mask';
@@ -89,7 +90,9 @@ async function decodeWideTile(blob: Blob, count: number) {
 
 export async function encodeProject(doc: PaintDocument) {
   const { prefix, assets } = await encodeProjectParts(doc);
-  return new Blob([prefix, ...assets], { type: 'application/x-paint-project' });
+  const parts = [prefix];
+  for (const asset of assets) parts.push(await readFileAsset(asset));
+  return new Blob(parts, { type: 'application/x-paint-project' });
 }
 
 export async function encodeProjectParts(doc: PaintDocument) {
@@ -101,17 +104,17 @@ export async function encodeProjectParts(doc: PaintDocument) {
 async function encodeSnapshot(doc: PaintDocument) {
   checkLayerTree(doc.layers);
   if (doc.plans) checkPlans(doc.layers, doc.plans);
-  const assets: Blob[] = [];
+  const assets: FileAsset[] = [];
   let size = 0;
-  function add(blob: Blob): Asset {
-    const result = { offset: size, size: blob.size, type: blob.type };
-    size += blob.size;
+  function add(asset: FileAsset): Asset {
+    const result = { offset: size, size: asset.size, type: asset.type };
+    size += asset.size;
     if (size > MAX_PROJECT_BYTES) throw new Error('项目超过 4 GiB。');
-    assets.push(blob);
+    assets.push(asset);
     return result;
   }
 
-  const originals = new Map<Blob, Asset>();
+  const originals = new Map<FileAsset, Asset>();
   const lookups = new Map<Cube, Asset>();
   const maskAssets = new Map<MaskRaster, Asset>();
   let hasGroupOrTextMask = false;
@@ -158,9 +161,10 @@ async function encodeSnapshot(doc: PaintDocument) {
     hasWidePixels ||= surface.wide;
     let source: Asset | undefined;
     if (surface.source) {
-      const blob = surface.source.blob ?? await surface.source.encodeFile();
-      source = originals.get(blob) ?? add(blob);
-      originals.set(blob, source);
+      const original = surface.source.kind === 'srgb' ? surface.source.blob
+        : surface.source.nativeAsset ?? surface.source.blob ?? await surface.source.encodeFile();
+      source = originals.get(original) ?? add(original);
+      originals.set(original, source);
     }
     const tiles: DiskRaster['tiles'] = [];
     for (const [key, tile] of surface.edits) {
@@ -274,6 +278,7 @@ export async function isProject(blob: Blob) {
 export interface ProjectSource {
   size: number;
   slice(start: number, end: number, type?: string): Blob | Promise<Blob>;
+  asset?(start: number, end: number, type: string): NativeFileAsset | undefined;
 }
 
 export async function decodeProject(sourceFile: ProjectSource): Promise<PaintDocument> {
@@ -303,7 +308,9 @@ export async function decodeProject(sourceFile: ProjectSource): Promise<PaintDoc
     const type = expectedType ? (asset.type === expectedType ? expectedType : '')
       : typeof asset.type === 'string' && /^image\/(?:png|jpeg|webp|avif|bmp|tiff|gif)$/.test(asset.type) ? asset.type : '';
     if ((expectedType || asset.type) && !type) throw new Error('项目资源格式无效。');
-    return { offset, size, blob: async () => sourceFile.slice(assetsStart + offset, assetsStart + offset + size, type) };
+    const start = assetsStart + offset;
+    const native = sourceFile.asset?.(start, start + size, type);
+    return { offset, size, native, blob: async () => native ? readFileAsset(native) : sourceFile.slice(start, start + size, type) };
   }
 
   const ids = new Set<string>();
@@ -397,8 +404,7 @@ export async function decodeProject(sourceFile: ProjectSource): Promise<PaintDoc
       const cacheKey = [asset.offset, asset.size, wide].join('/');
       source = sourceCache.get(cacheKey);
       if (!source) {
-        const blob = await asset.blob();
-        source = await (wide ? loadP3Source(blob) : loadSource(blob));
+        source = await (wide ? loadP3Source(asset.native ?? await asset.blob()) : loadSource(await asset.blob()));
       }
       sourceCache.set(cacheKey, source);
       if (source.width !== width || source.height !== height) throw new Error('原图尺寸与图层不匹配。');

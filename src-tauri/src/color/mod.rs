@@ -12,6 +12,8 @@ use tauri::{
 };
 use tauri_plugin_dialog::DialogExt;
 
+use crate::read_stream::{snapshot_range, FileRange};
+
 pub(super) const MAX_ICC_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = crate::MAX_FILE_BYTES;
 const PIXEL_PACKET_BYTES: usize = 4 * 1024 * 1024;
@@ -96,25 +98,47 @@ pub async fn decode_p3_image(app: AppHandle, request: Request<'_>) -> Result<Res
         return Err("图像文件大小无效。".into());
     }
     let image = bytes.to_vec();
+    tauri::async_runtime::spawn_blocking(move || decode_p3(&app, &image))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn decode_p3_snapshot_range(
+    app: AppHandle,
+    range: FileRange,
+) -> Result<Response, String> {
+    if range.size == 0 || range.size > MAX_IMAGE_BYTES {
+        return Err("图像文件大小无效。".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
-        let decoded = platform::decode_p3(&image)?;
-        let bytes = decoded.bytes()?;
-        if bytes.len() <= PIXEL_PACKET_BYTES {
-            return Ok(Response::new(bytes.to_vec()));
-        }
-        let state = app.state::<DecodedImages>();
-        let mut buffers = state.buffers.lock().map_err(|error| error.to_string())?;
-        if buffers.len() >= 2 {
-            return Err("已有图片正在载入。".into());
-        }
-        let id = state.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut header = bytes[..8].to_vec();
-        header.extend_from_slice(&id.to_le_bytes());
-        buffers.insert(id, decoded);
-        Ok(Response::new(header))
+        let source = snapshot_range(&app, &range)?;
+        let mut image = Vec::with_capacity(range.size);
+        source
+            .copy_to(&mut image)
+            .map_err(|error| error.to_string())?;
+        decode_p3(&app, &image)
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+fn decode_p3(app: &AppHandle, image: &[u8]) -> Result<Response, String> {
+    let decoded = platform::decode_p3(image)?;
+    let bytes = decoded.bytes()?;
+    if bytes.len() <= PIXEL_PACKET_BYTES {
+        return Ok(Response::new(bytes.to_vec()));
+    }
+    let state = app.state::<DecodedImages>();
+    let mut buffers = state.buffers.lock().map_err(|error| error.to_string())?;
+    if buffers.len() >= 2 {
+        return Err("已有图片正在载入。".into());
+    }
+    let id = state.next_id.fetch_add(1, Ordering::Relaxed);
+    let mut header = bytes[..8].to_vec();
+    header.extend_from_slice(&id.to_le_bytes());
+    buffers.insert(id, decoded);
+    Ok(Response::new(header))
 }
 
 #[tauri::command]

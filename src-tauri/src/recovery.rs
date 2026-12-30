@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs::File,
     io::{self, Read, Seek},
     path::PathBuf,
@@ -9,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    read_stream,
+    read_stream::{self, FileRange},
     recovery_store::{self, Asset, Catalog, Reader, Update, WriteReceipt},
     save_stream::{file_packet, MAX_CHUNK},
     MAX_PROJECT_BYTES,
@@ -44,6 +45,12 @@ pub(super) struct ReadTicket {
 pub(super) struct WriteTicket {
     ticket: u32,
     missing: Vec<usize>,
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct AssetSource {
+    index: usize,
+    range: FileRange,
 }
 
 pub(super) fn draft_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -175,12 +182,23 @@ pub async fn start_recovery_update(
     selected_id: String,
     prefix_bytes: usize,
     assets: Vec<Asset>,
+    sources: Vec<AssetSource>,
 ) -> Result<WriteTicket, String> {
     let path = draft_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let sessions = app.state::<Sessions>();
         let mut slot = sessions.writer.lock().map_err(|error| error.to_string())?;
-        let update = Update::start(
+        let mut ranges = HashMap::new();
+        for source in sources {
+            if assets
+                .get(source.index)
+                .is_none_or(|asset| source.range.size != asset.size)
+                || ranges.insert(source.index, source.range).is_some()
+            {
+                return Err("自动保存资源来源无效。".into());
+            }
+        }
+        let mut update = Update::start(
             path.parent().ok_or("自动保存位置无效。")?,
             Catalog {
                 selected_id,
@@ -189,6 +207,15 @@ pub async fn start_recovery_update(
             prefix_bytes,
         )
         .map_err(|error| error.to_string())?;
+        let mut native_sources = HashMap::new();
+        for &index in update.missing() {
+            if let Some(range) = ranges.get(&index) {
+                native_sources.insert(index, read_stream::snapshot_range(&app, range)?);
+            }
+        }
+        update
+            .copy_sources(&native_sources)
+            .map_err(|error| error.to_string())?;
         let ticket = sessions.next.fetch_add(1, Ordering::Relaxed);
         let missing = update.missing().to_vec();
         *slot = Some((ticket, update));

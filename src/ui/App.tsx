@@ -131,6 +131,7 @@ export function App() {
   const proofCache = useRef(new WeakMap<PrintSetup, { srgb?: ColorProof; p3?: ColorProof }>());
   const [theme, setTheme] = useState<'light' | 'dark'>(() => localStorage.getItem('paint-theme') === 'dark' ? 'dark' : 'light');
   const exportMenu = useRef<HTMLDetailsElement>(null);
+  const closeProjectSnapshot = useRef<(() => Promise<void>) | undefined>(undefined);
   const task = useRef(false);
   const transferring = useRef(false);
   const gestureRef = useRef(false);
@@ -209,7 +210,12 @@ export function App() {
         if (native && recoveryReadable) recovery.start(restored);
         setStarting(false);
       });
-    return () => { cancelled = true; recovery.stop(); };
+    return () => {
+      cancelled = true;
+      recovery.stop();
+      void closeProjectSnapshot.current?.();
+      closeProjectSnapshot.current = undefined;
+    };
   }, [editor, recovery]);
 
   useEffect(() => {
@@ -301,8 +307,10 @@ export function App() {
     });
   }
 
-  function replace(document: typeof doc, saved: boolean) {
+  function replace(document: typeof doc, saved: boolean, closeSnapshot?: () => Promise<void>) {
     editor.replace(document, saved);
+    void closeProjectSnapshot.current?.();
+    closeProjectSnapshot.current = closeSnapshot;
     setActiveReview(null);
     setShowPrintProof(false);
     setSelection(null);
@@ -336,16 +344,25 @@ export function App() {
     run(async () => {
       const source = await chooseDocument();
       if (!source) return;
+      let retained = false;
       try {
         if (!await permitReplacement()) return;
-        if (fileExtension(source.name) === 'psb' && source.size > MAX_FILE_BYTES) {
+        const format = fileExtension(source.name);
+        if (format === projectExtension) {
+          const next = await decodeProject(source.project);
+          await recovery.replaceDocument(() => {
+            replace(next, true, source.snapshot ? source.close : undefined);
+            retained = source.snapshot;
+          });
+          setMessage('已打开 ' + source.name);
+        } else if (format === 'psb' && source.size > MAX_FILE_BYTES) {
           const { decodeLargePhotoshop } = await import('../editor/photoshop');
           const { doc, warnings } = await decodeLargePhotoshop(source, displayName(source));
           await recovery.replaceDocument(() => replace(doc, true));
           setMessage('已打开 ' + source.name + (warnings.length ? ' · ' + warnings.join('、') : ''));
         } else await openDocument(await source.file());
       } finally {
-        await source.close();
+        if (!retained) await source.close();
       }
     });
   }

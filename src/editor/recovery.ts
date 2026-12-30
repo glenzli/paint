@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
-import { appendFileChunks, fileChunkBytes, readFileStream, type ReadTicket } from './file-stream';
+import { appendFileChunks, assetOrigin, fileChunkBytes, readFileAsset, readFileStream,
+  type FileAsset, type NativeFileRange, type ReadTicket } from './file-stream';
 import { decodeProject, encodeProjectParts } from './project';
 import { type EditorSnapshot, type EditorStore } from './store';
 
@@ -14,7 +15,7 @@ interface RecoveryAsset { id: string; size: number }
 interface RecoveryReader { ticket: number; selectedId: string; assets: RecoveryAsset[] }
 interface RecoveryWriter { ticket: number; missing: number[] }
 
-const recoveryAssets = new WeakMap<Blob, string>();
+const recoveryAssets = new WeakMap<FileAsset, string>();
 
 export async function readRecovery() {
   const snapshot = await invoke<RecoveryReader | null>('read_recovery_snapshot');
@@ -76,15 +77,23 @@ async function readIncrementalRecovery({ ticket, selectedId, assets }: RecoveryR
   }
 }
 
-async function writeRecovery(prefix: Blob, assets: Blob[], selectedId: string) {
-  const entries = assets.map(blob => {
-    const id = recoveryAssets.get(blob) ?? crypto.randomUUID().replaceAll('-', '');
-    recoveryAssets.set(blob, id);
-    return { id, size: blob.size };
+async function writeRecovery(prefix: Blob, assets: FileAsset[], selectedId: string) {
+  const sources: { index: number; range: NativeFileRange }[] = [];
+  const entries = assets.map((asset, index) => {
+    const id = recoveryAssets.get(asset) ?? crypto.randomUUID().replaceAll('-', '');
+    recoveryAssets.set(asset, id);
+    const origin = assetOrigin(asset);
+    if (origin) {
+      const { fileId, offset, size } = origin;
+      sources.push({ index, range: { fileId, offset, size } });
+    }
+    return { id, size: asset.size };
   });
-  const { ticket, missing } = await invoke<RecoveryWriter>('start_recovery_update', { selectedId, prefixBytes: prefix.size, assets: entries });
+  const { ticket, missing } = await invoke<RecoveryWriter>('start_recovery_update', { selectedId, prefixBytes: prefix.size, assets: entries, sources });
   try {
-    await appendFileChunks({ id: ticket }, new Blob([prefix, ...missing.map(index => assets[index])]), 'append_recovery_chunk');
+    const parts = [prefix];
+    for (const index of missing) parts.push(await readFileAsset(assets[index]));
+    await appendFileChunks({ id: ticket }, new Blob(parts), 'append_recovery_chunk');
     await invoke('commit_recovery_update', { ticket });
   } catch (error) {
     await invoke('cancel_recovery_update', { ticket }).catch(() => undefined);

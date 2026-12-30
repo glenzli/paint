@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 export const fileChunkBytes = 4 * 1024 * 1024;
 
 export interface FileTicket { id: number; name: string }
-export interface ReadTicket extends FileTicket { length: number }
+export interface ReadTicket extends FileTicket { length: number; snapshot: boolean }
 export interface ByteSource {
   size: number;
   read(offset: number, length: number): Promise<ArrayBuffer>;
@@ -12,8 +12,18 @@ export interface ByteSource {
 export interface StagedRange { offset: number; size: number }
 export type StagedPart = Uint8Array<ArrayBuffer> | StagedRange;
 
+export interface NativeFileRange { fileId: number; offset: number; size: number }
+export interface NativeFileAsset extends NativeFileRange { type: string }
+export type FileAsset = Blob | NativeFileAsset;
+
+const assetOrigins = new WeakMap<Blob, NativeFileRange>();
+
+export function assetOrigin(asset: FileAsset): NativeFileRange | undefined {
+  return asset instanceof Blob ? assetOrigins.get(asset) : asset;
+}
+
 export function closeFileRead(ticket: ReadTicket) {
-  return invoke('close_file_read', { id: ticket.id });
+  return invoke<void>('close_file_read', { id: ticket.id });
 }
 
 export function fileByteSource(ticket: ReadTicket): ByteSource {
@@ -22,6 +32,34 @@ export function fileByteSource(ticket: ReadTicket): ByteSource {
     if (chunk.byteLength !== length) throw new Error('读取的文件分块不完整。');
     return chunk;
   } };
+}
+
+export function fileProjectSource(ticket: ReadTicket) {
+  return {
+    size: ticket.length,
+    slice: (start: number, end: number, type = '') => readFileRangeBlob(ticket.id, start, end - start, type),
+    asset: (start: number, end: number, type: string): NativeFileAsset | undefined => ticket.snapshot
+      ? { fileId: ticket.id, offset: start, size: end - start, type }
+      : undefined,
+  };
+}
+
+async function readFileRangeBlob(fileId: number, offset: number, size: number, type: string) {
+  const parts: Blob[] = [];
+  for (let done = 0; done < size; done += fileChunkBytes) {
+    const length = Math.min(fileChunkBytes, size - done);
+    const chunk = await invoke<ArrayBuffer>('read_file_stream_range', { id: fileId, offset: offset + done, length });
+    if (chunk.byteLength !== length) throw new Error('读取的文件分块不完整。');
+    parts.push(new Blob([chunk]));
+  }
+  return new Blob(parts, { type });
+}
+
+export async function readFileAsset(asset: FileAsset) {
+  if (asset instanceof Blob) return asset;
+  const blob = await readFileRangeBlob(asset.fileId, asset.offset, asset.size, asset.type);
+  assetOrigins.set(blob, asset);
+  return blob;
 }
 
 export function blobByteSource(blob: Blob): ByteSource {
