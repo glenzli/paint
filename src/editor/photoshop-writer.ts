@@ -1,5 +1,6 @@
 import { type Layer, type LayerMaskData, type PixelData, type Psd } from 'ag-psd';
 import { type stagedFileStream, type StagedPart } from './file-stream';
+import { type PsbPlaneKind } from './photoshop-psb-stream';
 
 export type WriteLayer = Omit<Layer, 'imageData' | 'children' | 'mask'> & {
   pixels?: number;
@@ -16,10 +17,13 @@ export type WriteRequest =
   | { kind: 'copy'; id: number; offset: number; data: Uint16Array<ArrayBuffer> }
   | { kind: 'unpremultiply'; id: number }
   | { kind: 'coverage'; id: number; width: number; height: number; data: Uint16Array<ArrayBuffer> }
-  | { kind: 'pack'; id: number; pixels?: number; mask?: number; psb: boolean }
+  | { kind: 'start-psb-rows'; id: number; plane: PsbPlaneKind; width: number; height: number }
+  | { kind: 'write-psb-rows'; data: Uint16Array<ArrayBuffer> }
+  | { kind: 'finish-psb-rows' }
+  | { kind: 'pack'; id: number; pixels?: number; mask?: number; psb: boolean; stagedPixels?: number }
   | { kind: 'encode'; document: WriteDocument; psb: boolean };
 
-export type WriteReply = { blob?: Blob; parts?: StagedPart[]; error?: string };
+export type WriteReply = { blob?: Blob; parts?: StagedPart[]; recycled?: ArrayBuffer; error?: string };
 export type StageReply = { offset: number } | { error: string };
 
 const copyWords = 2 * 1024 * 1024;
@@ -27,6 +31,7 @@ const copyWords = 2 * 1024 * 1024;
 export class PhotoshopWriter {
   private readonly worker = new Worker(new URL('./photoshop.worker.ts', import.meta.url), { type: 'module' });
   private readonly spoolPort?: MessagePort;
+  private rowBuffer?: ArrayBuffer;
   private next = 0;
 
   constructor(private readonly output?: ReturnType<typeof stagedFileStream>) {
@@ -39,6 +44,8 @@ export class PhotoshopWriter {
     };
     this.worker.postMessage({ kind: 'stage-port', port: port2 } satisfies WriteRequest, [port2]);
   }
+
+  get stagesPsb() { return Boolean(this.output); }
 
   private send(request: WriteRequest, transfer: Transferable[] = []) {
     return new Promise<WriteReply>((resolve, reject) => {
@@ -77,6 +84,23 @@ export class PhotoshopWriter {
     return id;
   }
 
+  async streamPsb(plane: PsbPlaneKind, width: number, height: number,
+    rows: (write: (data: Uint16Array<ArrayBuffer>) => Promise<void>, allocate: (words: number) => Uint16Array<ArrayBuffer>) => Promise<void>) {
+    const id = this.next++;
+    await this.send({ kind: 'start-psb-rows', id, plane, width, height });
+    await rows(async data => {
+      const reusable = data.buffer === this.rowBuffer;
+      const { recycled } = await this.send({ kind: 'write-psb-rows', data }, [data.buffer]);
+      if (reusable) this.rowBuffer = recycled;
+    }, words => {
+      const bytes = words * Uint16Array.BYTES_PER_ELEMENT;
+      if (!this.rowBuffer || this.rowBuffer.byteLength < bytes) this.rowBuffer = new ArrayBuffer(bytes);
+      return new Uint16Array(this.rowBuffer, 0, words);
+    });
+    await this.send({ kind: 'finish-psb-rows' });
+    return id;
+  }
+
   async encode(document: WriteDocument, psb: boolean) {
     const { blob, parts } = await this.send({ kind: 'encode', document, psb });
     if (parts && this.output) {
@@ -87,9 +111,9 @@ export class PhotoshopWriter {
     return blob;
   }
 
-  async pack(pixels: number | undefined, mask: number | undefined, psb: boolean) {
+  async pack(pixels: number | undefined, mask: number | undefined, psb: boolean, stagedPixels?: number) {
     const id = this.next++;
-    await this.send({ kind: 'pack', id, pixels, mask, psb });
+    await this.send({ kind: 'pack', id, pixels, mask, psb, stagedPixels });
     return id;
   }
 

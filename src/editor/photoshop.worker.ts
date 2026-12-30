@@ -1,20 +1,24 @@
 import { writePsdUint8Array, type ChannelID, type Layer, type LayerRawData, type LayerRawDataChannel, type PixelData, type Psd } from 'ag-psd';
-import { fileChunkBytes, type StagedPart, type StagedRange } from './file-stream';
-import { type StageReply, type WriteRequest, type WriteLayer, type WriteReply } from './photoshop-writer';
+import { type StagedPart } from './file-stream';
+import { PsbRows, PsbSpool, type StagedPlane } from './photoshop-psb-stream';
+import { type WriteRequest, type WriteLayer, type WriteReply } from './photoshop-writer';
 import { channelPlaceholder, expandWidePsb, MAX_PSB_BYTES, type DeferredChannel } from './photoshop-wide-export';
 
 const images = new Map<number, PixelData>();
 const coverages = new Map<number, PixelData>();
-type PackedData = Blob | StagedRange;
+type PackedData = Blob | StagedPlane;
 type PackedPlane = Omit<LayerRawDataChannel, 'data'> & { data?: PackedData | Uint8Array };
 type PackedLayer = Omit<LayerRawData, 'channels'> & { channels: PackedPlane[] };
 const packedLayers = new Map<number, PackedLayer>();
+const stagedMasks = new Map<number, StagedPlane>();
+const stagedPreviews = new Map<number, { width: number; height: number; planes: StagedPlane[] }>();
 const opaque = new Set<number>();
 const maximum = 65535;
 const fileLimit = 512 * 1024 * 1024;
 const photoshopMime = 'image/vnd.adobe.photoshop';
 let packedBytes = 0;
-let spoolPort: MessagePort | undefined;
+let spool: PsbSpool | undefined;
+let streaming: { id: number; rows: PsbRows } | undefined;
 
 function image(id: number) {
   const value = images.get(id);
@@ -45,28 +49,6 @@ function layerData({ pixels, packed, children, mask, ...properties }: WriteLayer
   } };
 }
 
-function stageChunk(port: MessagePort, bytes: Uint8Array<ArrayBuffer>) {
-  const size = bytes.byteLength;
-  return new Promise<StagedRange>((resolve, reject) => {
-    port.onmessage = ({ data }: MessageEvent<StageReply>) => {
-      if ('error' in data) reject(new Error(data.error));
-      else resolve({ offset: data.offset, size });
-    };
-    port.postMessage(bytes, [bytes.buffer]);
-  });
-}
-
-async function stagePlane(port: MessagePort, blob: Blob): Promise<StagedRange> {
-  let offset = 0;
-  for (let start = 0; start < blob.size; start += fileChunkBytes) {
-    const bytes = new Uint8Array(await blob.slice(start, start + fileChunkBytes).arrayBuffer());
-    const chunk = await stageChunk(port, bytes);
-    if (start === 0) offset = chunk.offset;
-    if (chunk.offset !== offset + start) throw new Error('PSB 暂存通道不连续。');
-  }
-  return { offset, size: blob.size };
-}
-
 async function packChannel({ data, width, height }: PixelData, channel: number, stride: number) {
   let row = 0;
   const input = new ReadableStream<Uint8Array<ArrayBuffer>>({
@@ -91,16 +73,25 @@ async function packChannel({ data, width, height }: PixelData, channel: number, 
   return new Response(input.pipeThrough(new CompressionStream('deflate'))).blob();
 }
 
-async function packLayer(id: number, pixels: number | undefined, mask: number | undefined, psb: boolean) {
-  const channels: PackedPlane[] = [];
+function storePacked(id: number, channels: PackedPlane[], psb: boolean, from = 0) {
+  for (const { data } of channels.slice(from)) packedBytes += data instanceof Uint8Array ? data.byteLength : data?.size ?? 0;
+  if (packedBytes > (psb ? MAX_PSB_BYTES : fileLimit)) throw new Error('Photoshop 图层超过导出大小上限。');
+  packedLayers.set(id, { channels, colorMode: 3, bitsPerChannel: 16, large: psb });
+}
+
+async function packLayer(id: number, pixels: number | undefined, mask: number | undefined, psb: boolean, stagedPixels?: number) {
+  const staged = stagedPixels === undefined ? undefined : packedLayers.get(stagedPixels);
+  if (stagedPixels !== undefined && !staged) throw new Error('缺少暂存的 PSB 图层像素。');
+  const channels: PackedPlane[] = staged ? [...staged.channels] : [];
+  const existing = channels.length;
   const rgba = pixels === undefined ? undefined : image(pixels);
   const samples = [[-1, 3], [0, 0], [1, 1], [2, 2]] as const;
   async function plane(channel: ChannelID, value: PixelData, offset: number, stride = 4): Promise<PackedPlane> {
     const blob = await packChannel(value, offset, stride);
-    const data = !psb ? new Uint8Array(await blob.arrayBuffer()) : spoolPort ? await stagePlane(spoolPort, blob) : blob;
+    const data = psb ? blob : new Uint8Array(await blob.arrayBuffer());
     return { id: channel, compression: 3, data };
   }
-  for (const [channel, offset] of samples) {
+  if (!staged) for (const [channel, offset] of samples) {
     if (channel === -1 && psb && pixels !== undefined && opaque.has(pixels)) continue;
     channels.push(rgba ? await plane(channel, rgba, offset) : { id: channel, compression: 0 });
   }
@@ -109,23 +100,23 @@ async function packLayer(id: number, pixels: number | undefined, mask: number | 
     opaque.delete(pixels);
   }
   if (mask !== undefined) {
-    const coverage = coverages.get(mask);
-    if (!coverage) throw new Error('缺少 Photoshop 图层蒙版。');
-    channels.push(await plane(-2, coverage, 0, 1));
-    coverages.delete(mask);
+    const stagedMask = stagedMasks.get(mask);
+    if (stagedMask) {
+      channels.push({ id: -2, compression: 3, data: stagedMask });
+      stagedMasks.delete(mask);
+    } else {
+      const coverage = coverages.get(mask);
+      if (!coverage) throw new Error('缺少 Photoshop 图层蒙版。');
+      channels.push(await plane(-2, coverage, 0, 1));
+      coverages.delete(mask);
+    }
   }
-  packedBytes += channels.reduce((total, { data }) => total + (data instanceof Uint8Array ? data.byteLength : data?.size ?? 0), 0);
-  if (packedBytes > (psb ? MAX_PSB_BYTES : fileLimit)) throw new Error('Photoshop 图层超过导出大小上限。');
-  packedLayers.set(id, { channels, colorMode: 3, bitsPerChannel: 16, large: psb });
+  if (stagedPixels !== undefined) packedLayers.delete(stagedPixels);
+  storePacked(id, channels, psb, existing);
 }
 
-async function encodeWide(document: Psd, merged: PixelData, psb: boolean, deferred: DeferredChannel<PackedData>[],
-  fullyOpaque: boolean): Promise<WriteReply> {
-  const { width, height, data } = merged;
-  if (!(data instanceof Uint16Array) || width !== document.width || height !== document.height || data.length !== width * height * 4) {
-    throw new Error('Photoshop 合成预览与画布尺寸或位深不匹配。');
-  }
-  const hasAlpha = !fullyOpaque;
+function widePrefix(document: Psd, psb: boolean, deferred: DeferredChannel<PackedData>[], hasAlpha: boolean) {
+  const { width, height } = document;
   const channels = hasAlpha ? 4 : 3;
 
   // Layer bounds are independent of the merged image. Use ag-psd for the file
@@ -145,10 +136,22 @@ async function encodeWide(document: Psd, merged: PixelData, psb: boolean, deferr
   if (prefix.length + width * height * channels * 2 > (psb ? MAX_PSB_BYTES : fileLimit)) {
     throw new Error(psb ? 'PSB 文件超过 4 GiB。' : 'PSD 文件超过 512 MB。');
   }
-  const parts: (Uint8Array<ArrayBuffer> | PackedData)[] = prefix.parts;
-  const samplesPerPart = spoolPort ? fileChunkBytes / 2 : 256 * 1024;
+  return prefix.parts;
+}
+
+function encodeWide(document: Psd, merged: PixelData, psb: boolean, deferred: DeferredChannel<PackedData>[], fullyOpaque: boolean) {
+  const { width, height, data } = merged;
+  if (!(data instanceof Uint16Array) || width !== document.width || height !== document.height || data.length !== width * height * 4) {
+    throw new Error('Photoshop 合成预览与画布尺寸或位深不匹配。');
+  }
+  const parts: BlobPart[] = [];
+  for (const part of widePrefix(document, psb, deferred, !fullyOpaque)) {
+    if (!(part instanceof Uint8Array) && !(part instanceof Blob)) throw new Error('PSB 暂存数据与输出目标不符。');
+    parts.push(part);
+  }
+  const channels = fullyOpaque ? 3 : 4;
+  const samplesPerPart = 256 * 1024;
   const pixels = width * height;
-  let mergedRange: StagedRange | undefined;
   for (let channel = 0; channel < channels; channel++) {
     for (let start = 0; start < pixels; start += samplesPerPart) {
       const end = Math.min(start + samplesPerPart, pixels);
@@ -163,20 +166,25 @@ async function encodeWide(document: Psd, merged: PixelData, psb: boolean, deferr
         bytes[out++] = sample >>> 8;
         bytes[out++] = sample;
       }
-      if (spoolPort) {
-        const staged = await stageChunk(spoolPort, bytes);
-        mergedRange ??= { offset: staged.offset, size: 0 };
-        if (staged.offset !== mergedRange.offset + mergedRange.size) throw new Error('PSB 暂存预览不连续。');
-        mergedRange.size += staged.size;
-      } else parts.push(new Blob([bytes]));
+      parts.push(new Blob([bytes]));
     }
   }
-  if (mergedRange) {
-    parts.push(mergedRange);
-    if (parts.some(part => part instanceof Blob)) throw new Error('PSB 暂存数据不完整。');
-    return { parts: parts.filter((part): part is StagedPart => !(part instanceof Blob)) };
+  return { blob: new Blob(parts, { type: photoshopMime }) };
+}
+
+function encodeStaged(document: Psd, preview: { width: number; height: number; planes: StagedPlane[] },
+  deferred: DeferredChannel<PackedData>[]): WriteReply {
+  const { width, height, planes } = preview;
+  if (width !== document.width || height !== document.height || planes.some(plane => plane.size !== width * height * 2)) {
+    throw new Error('PSB 暂存预览尺寸不完整。');
   }
-  return { blob: new Blob(parts.filter(part => part instanceof Blob || part instanceof Uint8Array), { type: photoshopMime }) };
+  const parts: StagedPart[] = [];
+  for (const part of [...widePrefix(document, true, deferred, planes.length === 4), ...planes]) {
+    if (part instanceof Blob) throw new Error('PSB 暂存数据与输出目标不符。');
+    if (part instanceof Uint8Array) parts.push(part);
+    else parts.push(...part.ranges);
+  }
+  return { parts };
 }
 
 async function handle(request: Exclude<WriteRequest, { kind: 'stage-port' }>): Promise<WriteReply> {
@@ -197,25 +205,50 @@ async function handle(request: Exclude<WriteRequest, { kind: 'stage-port' }>): P
     case 'coverage':
       coverages.set(request.id, { width: request.width, height: request.height, data: request.data });
       return {};
+    case 'start-psb-rows':
+      if (!spool || streaming) throw new Error('PSB 分带编码未就绪。');
+      streaming = { id: request.id, rows: new PsbRows(spool, request.plane, request.width, request.height) };
+      return {};
+    case 'write-psb-rows':
+      if (!streaming) throw new Error('PSB 分带编码未就绪。');
+      await streaming.rows.write(request.data);
+      return { recycled: request.data.buffer };
+    case 'finish-psb-rows': {
+      if (!streaming) throw new Error('PSB 分带编码未就绪。');
+      const { id, rows } = streaming;
+      const planes = await rows.finish();
+      streaming = undefined;
+      if (rows.kind === 'preview') stagedPreviews.set(id, { width: rows.width, height: rows.height, planes });
+      else if (rows.kind === 'mask') stagedMasks.set(id, planes[0]);
+      else {
+        const channels: PackedPlane[] = ([0, 1, 2] as const).map(channel => ({ id: channel, compression: 3, data: planes[channel] }));
+        if (planes[3]) channels.unshift({ id: -1, compression: 3, data: planes[3] });
+        storePacked(id, channels, true);
+      }
+      return {};
+    }
     case 'pack':
-      await packLayer(request.id, request.pixels, request.mask, request.psb);
+      await packLayer(request.id, request.pixels, request.mask, request.psb, request.stagedPixels);
       return {};
     case 'encode': {
       const { pixels, children, ...document } = request.document;
       const deferred: DeferredChannel<PackedData>[] = [];
       const doc = { ...document, children: children.map(layer => layerData(layer, deferred)) };
-      const merged = image(pixels);
+      const staged = stagedPreviews.get(pixels);
       let reply: WriteReply;
-      if (doc.bitsPerChannel === 16) {
-        reply = await encodeWide(doc, merged, request.psb, deferred, opaque.has(pixels));
+      if (staged) reply = encodeStaged(doc, staged, deferred);
+      else if (doc.bitsPerChannel === 16) {
+        reply = encodeWide(doc, image(pixels), request.psb, deferred, opaque.has(pixels));
       } else {
-        const data = writePsdUint8Array({ ...doc, imageData: merged }, { psb: request.psb, noBackground: true });
+        const data = writePsdUint8Array({ ...doc, imageData: image(pixels) }, { psb: request.psb, noBackground: true });
         if (data.byteLength > fileLimit) throw new Error('PSD/PSB 文件超过 512 MB。');
         reply = { blob: new Blob([data as Uint8Array<ArrayBuffer>], { type: photoshopMime }) };
       }
       images.clear();
       coverages.clear();
       packedLayers.clear();
+      stagedMasks.clear();
+      stagedPreviews.clear();
       opaque.clear();
       return reply;
     }
@@ -224,9 +257,12 @@ async function handle(request: Exclude<WriteRequest, { kind: 'stage-port' }>): P
 
 self.onmessage = async (event: MessageEvent<WriteRequest>) => {
   if (event.data.kind === 'stage-port') {
-    spoolPort = event.data.port;
+    spool = new PsbSpool(event.data.port);
     return;
   }
-  try { self.postMessage(await handle(event.data)); }
+  try {
+    const reply = await handle(event.data);
+    self.postMessage(reply, { transfer: reply.recycled ? [reply.recycled] : [] });
+  }
   catch (error) { self.postMessage({ error: error instanceof Error ? error.message : String(error) } satisfies WriteReply); }
 };

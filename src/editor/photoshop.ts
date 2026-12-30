@@ -11,14 +11,14 @@ import { blobByteSource, type ByteSource, type stagedFileStream } from './file-s
 import { clamp, intersection, pixelRect, type Point, type Rect } from './geometry';
 import { planLayeredExport, type ExchangeLayer } from './layered-export';
 import { MAX_LAYER_DEPTH, MAX_LAYERS } from './layers';
-import { rasterMask, rasterMask16, type Mask, type MaskRaster, type MaskShape } from './mask';
+import { rasterMask, rasterMask16, rasterMask16ForExport, type Mask, type MaskRaster, type MaskShape } from './mask';
 import { encodeProfiledRgba16 } from './png16';
 import { readPsbComposite, readPsbPlane } from './photoshop-planes';
 import { readLargePsb } from './photoshop-range';
 import { PhotoshopWriter, type WriteLayer, type WriteDocument } from './photoshop-writer';
 import { MAX_FILE_BYTES } from './project';
 import { checkImageSize, context2D, encodeCanvas, loadP3Source, loadSource, makeCanvas, p3Source, type WideImageSource } from './raster';
-import { CanvasRenderer, exportP3Pixels, exportPixels, exportWorkQueue } from './renderer';
+import { CanvasRenderer, exportP3Pixels, exportPixels, exportWorkQueue, streamP3Bands } from './renderer';
 import { P3_16, U16_MAX } from './wide-color';
 
 const rgbMode: ColorMode = 3;
@@ -101,12 +101,19 @@ async function preparePhotoshop(doc: PaintDocument, writer: PhotoshopWriter, psb
   }
 
   async function storeMaskCoverage(mask: Mask, area: Rect) {
-    const coverage = new Uint16Array(area.width * area.height);
-    for (let row = 0; row < area.height; row += 128) {
-      const tile = { ...area, y: area.y + row, height: Math.min(128, area.height - row) };
-      coverage.set(rasterMask16(mask, tile, tile.width, tile.height), row * area.width);
-      if (row + tile.height < area.height) await queue.next();
+    async function stripes(receive: (data: Uint16Array<ArrayBuffer>, row: number) => void | Promise<void>) {
+      for (let row = 0; row < area.height; row += 128) {
+        const tile = { ...area, y: area.y + row, height: Math.min(128, area.height - row) };
+        const samples = writer.stagesPsb
+          ? await rasterMask16ForExport(mask, tile, queue.next)
+          : rasterMask16(mask, tile, tile.width, tile.height);
+        await receive(samples, row);
+        if (row + tile.height < area.height) await queue.next();
+      }
     }
+    if (writer.stagesPsb) return writer.streamPsb('mask', area.width, area.height, stripes);
+    const coverage = new Uint16Array(area.width * area.height);
+    await stripes((samples, row) => { coverage.set(samples, row * area.width); });
     return writer.storeCoverage(area.width, area.height, coverage);
   }
 
@@ -120,10 +127,26 @@ async function preparePhotoshop(doc: PaintDocument, writer: PhotoshopWriter, psb
       pixels: wide ? await storeMaskCoverage(mask, area) : await writer.store(maskImage(mask, area)) };
   }
 
-  async function renderImage(layers: Layer[], area: Rect) {
+  async function renderImage(layers: Layer[], area: Rect, merged = false) {
     if (!wide) return writer.store(await exportPixels({ ...doc, layers }, area, renderer));
+    if (writer.stagesPsb) return writer.streamPsb(merged ? 'preview' : 'layer', area.width, area.height,
+      (write, allocate) => streamP3Bands({ ...doc, layers }, area, renderer, painting, write, allocate));
     const data = await exportP3Pixels({ ...doc, layers }, area, undefined, renderer, painting);
     return writer.store({ width: area.width, height: area.height, data }, true);
+  }
+
+  async function packOriginal(frame: Rect, original: WideImageSource) {
+    if (writer.stagesPsb) return writer.streamPsb('layer', frame.width, frame.height, async (write, allocate) => {
+      const stripe = frame.width * 4 * 64;
+      for (let offset = 0; offset < original.pixels.length; offset += stripe) {
+        const source = original.pixels.subarray(offset, offset + stripe);
+        const data = allocate(source.length);
+        data.set(source);
+        await write(data);
+      }
+    });
+    const pixels = await writer.copyWide(frame.width, frame.height, original.pixels);
+    return writer.pack(pixels, undefined, psb);
   }
 
   async function writeStack(stack: ExchangeLayer[]): Promise<WriteLayer[]> {
@@ -149,8 +172,7 @@ async function preparePhotoshop(doc: PaintDocument, writer: PhotoshopWriter, psb
       if (original) {
         let packed = packedOriginals.get(original);
         if (packed === undefined) {
-          const pixels = await writer.copyWide(frame.width, frame.height, original.pixels);
-          packed = await writer.pack(pixels, undefined, psb);
+          packed = await packOriginal(frame, original);
           packedOriginals.set(original, packed);
         }
         output.push({ ...common, ...bounds, packed });
@@ -172,7 +194,9 @@ async function preparePhotoshop(doc: PaintDocument, writer: PhotoshopWriter, psb
       } else {
         pixels = await renderImage(layer.render, frame);
       }
-      const packed = wide ? await writer.pack(pixels, mask?.pixels, psb) : undefined;
+      let packed: number | undefined;
+      if (writer.stagesPsb) packed = mask ? await writer.pack(undefined, mask.pixels, psb, pixels) : pixels;
+      else if (wide) packed = await writer.pack(pixels, mask?.pixels, psb);
       output.push({ ...common, ...bounds, pixels, packed, mask });
     }
     return output;
@@ -181,7 +205,7 @@ async function preparePhotoshop(doc: PaintDocument, writer: PhotoshopWriter, psb
   try {
     reserve(doc.frame);
     const children = await writeStack(planLayeredExport(doc.layers, doc.frame, 'photoshop'));
-    const pixels = await renderImage(doc.layers, doc.frame);
+    const pixels = await renderImage(doc.layers, doc.frame, true);
     return { width: doc.frame.width, height: doc.frame.height, pixels, children,
       colorMode: rgbMode, bitsPerChannel: wide ? 16 : 8,
       imageResources: { iccProfile: profile, versionInfo: { hasRealMergedData: true, writerName: 'Paint', readerName: 'Paint', fileVersion: 1 } } };

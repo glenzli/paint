@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -15,12 +15,28 @@ use tauri::{
 use tempfile::{Builder, NamedTempFile};
 
 const MAX_CHUNK: usize = 4 * 1024 * 1024;
-const MAX_COPY: usize = 16 * 1024 * 1024;
+const COPY_BUFFER: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub struct Streams {
     next_id: AtomicU32,
-    files: Mutex<HashMap<u32, Pending>>,
+    files: Mutex<Registry>,
+}
+
+#[derive(Default)]
+struct Registry {
+    pending: HashMap<u32, Pending>,
+    assembling: Option<PathBuf>,
+}
+
+struct AssemblySlot<'a>(&'a Mutex<Registry>);
+
+impl Drop for AssemblySlot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut registry) = self.0.lock() {
+            registry.assembling = None;
+        }
+    }
 }
 
 struct Pending {
@@ -52,6 +68,13 @@ pub struct Ticket {
     name: String,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StagedPart {
+    Bytes { bytes: Vec<u8> },
+    Range { offset: usize, size: usize },
+}
+
 fn start(app: &AppHandle, target: PathBuf, recovery: bool, limit: usize) -> Result<Ticket, String> {
     let name = target
         .file_name()
@@ -63,10 +86,15 @@ fn start(app: &AppHandle, target: PathBuf, recovery: bool, limit: usize) -> Resu
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let streams = app.state::<Streams>();
-    let mut files = streams.files.lock().map_err(|error| error.to_string())?;
-    if files
-        .values()
-        .any(|file| file.recovery == recovery || file.target == target)
+    let mut registry = streams.files.lock().map_err(|error| error.to_string())?;
+    if registry
+        .assembling
+        .as_ref()
+        .is_some_and(|active| !recovery || *active == target)
+        || registry
+            .pending
+            .values()
+            .any(|file| file.recovery == recovery || file.target == target)
     {
         return Err("已有一份文件正在保存。".into());
     }
@@ -75,7 +103,7 @@ fn start(app: &AppHandle, target: PathBuf, recovery: bool, limit: usize) -> Resu
         .tempfile_in(parent)
         .map_err(|error| error.to_string())?;
     let id = streams.next_id.fetch_add(1, Ordering::Relaxed);
-    files.insert(
+    registry.pending.insert(
         id,
         Pending {
             target,
@@ -127,7 +155,7 @@ pub async fn append_file_stream(app: AppHandle, request: Request<'_>) -> Result<
     tauri::async_runtime::spawn_blocking(move || {
         let streams = app.state::<Streams>();
         let mut files = streams.files.lock().map_err(|error| error.to_string())?;
-        let file = files.get_mut(&id).ok_or("保存已结束。")?;
+        let file = files.pending.get_mut(&id).ok_or("保存已结束。")?;
         file.reserve(file.length, bytes.len())?;
         file.temporary
             .write_all(&bytes)
@@ -159,7 +187,7 @@ pub async fn stage_file_stream_chunk(
     tauri::async_runtime::spawn_blocking(move || {
         let streams = app.state::<Streams>();
         let mut files = streams.files.lock().map_err(|error| error.to_string())?;
-        let file = files.get_mut(&id).ok_or("保存已结束。")?;
+        let file = files.pending.get_mut(&id).ok_or("保存已结束。")?;
         if file.recovery {
             return Err("自动保存不接受暂存数据。".into());
         }
@@ -186,39 +214,108 @@ pub async fn stage_file_stream_chunk(
     .map_err(|error| error.to_string())?
 }
 
+fn take_file(app: &AppHandle, id: u32) -> Result<Pending, String> {
+    app.state::<Streams>()
+        .files
+        .lock()
+        .map_err(|error| error.to_string())?
+        .pending
+        .remove(&id)
+        .ok_or_else(|| "保存已结束。".into())
+}
+
+fn publish(mut file: Pending) -> Result<(), String> {
+    if file.length == 0 {
+        return Err("文件内容不完整。".into());
+    }
+    if file.recovery {
+        let prefix_len = file.length.min(crate::recovery::MAX_PREFIX);
+        let mut prefix = vec![0; prefix_len];
+        file.temporary
+            .rewind()
+            .and_then(|()| file.temporary.read_exact(&mut prefix))
+            .map_err(|error| error.to_string())?;
+        crate::recovery::validate_prefix(&prefix, file.length)?;
+    }
+    file.temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    file.temporary
+        .persist(&file.target)
+        .map_err(|error| error.error.to_string())?;
+    #[cfg(unix)]
+    if file.recovery {
+        if let Some(parent) = file.target.parent() {
+            File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub async fn copy_file_stream_range(
+pub async fn assemble_file_stream(
     app: AppHandle,
     id: u32,
-    offset: usize,
-    length: usize,
+    parts: Vec<StagedPart>,
 ) -> Result<(), String> {
-    if length == 0 || length > MAX_COPY {
-        return Err("暂存分块大小无效。".into());
-    }
     tauri::async_runtime::spawn_blocking(move || {
+        // Own the export ticket and let recovery keep using the shared stream registry.
         let streams = app.state::<Streams>();
-        let mut files = streams.files.lock().map_err(|error| error.to_string())?;
-        let file = files.get_mut(&id).ok_or("保存已结束。")?;
-        file.reserve(file.length, length)?;
-        let spool = file.spool.as_mut().ok_or("保存没有可读取的暂存数据。")?;
-        if offset > spool.length || length > spool.length - offset {
-            return Err("暂存数据范围无效。".into());
+        let mut registry = streams.files.lock().map_err(|error| error.to_string())?;
+        if registry.assembling.is_some() {
+            return Err("已有一份 PSB 正在拼装。".into());
         }
-        spool
-            .file
-            .seek(SeekFrom::Start(offset as u64))
-            .map_err(|error| error.to_string())?;
-        let copied = io::copy(
-            &mut (&mut spool.file).take(length as u64),
-            file.temporary.as_file_mut(),
-        )
-        .map_err(|error| error.to_string())?;
-        if copied != length as u64 {
-            return Err("暂存文件内容不完整。".into());
+        let mut file = registry.pending.remove(&id).ok_or("保存已结束。")?;
+        if file.length != 0 {
+            return Err("PSB 输出位置已写入数据。".into());
         }
-        file.length += length;
-        Ok(())
+        let mut spool = file.spool.take().ok_or("保存没有可读取的暂存数据。")?;
+        registry.assembling = Some(file.target.clone());
+        drop(registry);
+        let _slot = AssemblySlot(&streams.files);
+        let mut buffer = vec![0; COPY_BUFFER];
+        let mut inline = 0;
+        for part in parts {
+            match part {
+                StagedPart::Bytes { bytes } => {
+                    if bytes.len() > MAX_CHUNK - inline {
+                        return Err("PSB 文件头超过上限。".into());
+                    }
+                    inline += bytes.len();
+                    file.reserve(file.length, bytes.len())?;
+                    file.temporary
+                        .write_all(&bytes)
+                        .map_err(|error| error.to_string())?;
+                    file.length += bytes.len();
+                }
+                StagedPart::Range { offset, size } => {
+                    if offset > spool.length || size > spool.length - offset {
+                        return Err("暂存数据范围无效。".into());
+                    }
+                    file.reserve(file.length, size)?;
+                    spool
+                        .file
+                        .seek(SeekFrom::Start(offset as u64))
+                        .map_err(|error| error.to_string())?;
+                    let mut remaining = size;
+                    while remaining > 0 {
+                        let length = remaining.min(buffer.len());
+                        spool
+                            .file
+                            .read_exact(&mut buffer[..length])
+                            .and_then(|()| file.temporary.write_all(&buffer[..length]))
+                            .map_err(|error| error.to_string())?;
+                        remaining -= length;
+                    }
+                    file.length += size;
+                }
+            }
+        }
+        drop(spool);
+        publish(file)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -226,45 +323,9 @@ pub async fn copy_file_stream_range(
 
 #[tauri::command]
 pub async fn finish_file_stream(app: AppHandle, id: u32) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let streams = app.state::<Streams>();
-        let mut file = streams
-            .files
-            .lock()
-            .map_err(|error| error.to_string())?
-            .remove(&id)
-            .ok_or("保存已结束。")?;
-        if file.length == 0 {
-            return Err("文件内容不完整。".into());
-        }
-        if file.recovery {
-            let prefix_len = file.length.min(crate::recovery::MAX_PREFIX);
-            let mut prefix = vec![0; prefix_len];
-            file.temporary
-                .rewind()
-                .and_then(|()| file.temporary.read_exact(&mut prefix))
-                .map_err(|error| error.to_string())?;
-            crate::recovery::validate_prefix(&prefix, file.length)?;
-        }
-        file.temporary
-            .as_file()
-            .sync_all()
-            .map_err(|error| error.to_string())?;
-        file.temporary
-            .persist(&file.target)
-            .map_err(|error| error.error.to_string())?;
-        #[cfg(unix)]
-        if file.recovery {
-            if let Some(parent) = file.target.parent() {
-                File::open(parent)
-                    .and_then(|directory| directory.sync_all())
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || publish(take_file(&app, id)?))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -273,6 +334,7 @@ pub fn cancel_file_stream(app: AppHandle, id: u32) -> Result<(), String> {
         .files
         .lock()
         .map_err(|error| error.to_string())?
+        .pending
         .remove(&id);
     Ok(())
 }

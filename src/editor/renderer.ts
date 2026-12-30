@@ -832,11 +832,13 @@ export class CanvasRenderer {
   }
 
   private renderStack(layers: readonly Layer[], pass: Pass, scene: Scene, multiplier = 1) {
-    for (const layer of layers) {
-      if (!drawn(layer)) continue;
-      if (layer.kind === 'adjustment') this.applyAdjustment(layer, pass, scene, multiplier);
-      else this.renderLayer(layer, pass, scene, multiplier);
-    }
+    for (const layer of layers) this.renderStackLayer(layer, pass, scene, multiplier);
+  }
+
+  private renderStackLayer(layer: Layer, pass: Pass, scene: Scene, multiplier: number) {
+    if (!drawn(layer)) return;
+    if (layer.kind === 'adjustment') this.applyAdjustment(layer, pass, scene, multiplier);
+    else this.renderLayer(layer, pass, scene, multiplier);
   }
 
   private sceneKey({ view, clipped, scissor }: Scene) {
@@ -1282,7 +1284,7 @@ export class CanvasRenderer {
     return false;
   }
 
-  render(doc: PaintDocument, view: Rect, width: number, height: number, proof?: ColorProof, wideDisplay = false, activeLayer?: string | null) {
+  private prepareRender(doc: PaintDocument, view: Rect, width: number, height: number, wideDisplay: boolean, show: boolean) {
     const settling = this.cameraPreviewActive;
     this.cameraPreviewActive = false;
     if (this.progressive) this.releaseMaskPageSources();
@@ -1305,11 +1307,16 @@ export class CanvasRenderer {
     const gl = this.gl;
     const display = wide && wideDisplay ? 'display-p3' : 'srgb';
     if ('drawingBufferColorSpace' in gl && gl.drawingBufferColorSpace !== display) gl.drawingBufferColorSpace = display;
-    const { halo, sx, sy, padX, padY, targetWidth, targetHeight, scene } = this.viewportLayout(doc, view, width, height);
-    this.setPreviewScale(wideDisplay ? Math.min(sx, sy) : Infinity, settling);
-    this.resize(targetWidth, targetHeight, width, height);
+    const layout = this.viewportLayout(doc, view, width, height);
+    this.setPreviewScale(wideDisplay ? Math.min(layout.sx, layout.sy) : Infinity, settling);
+    this.resize(layout.targetWidth, layout.targetHeight, show ? width : 1, show ? height : 1);
+    gl.viewport(0, 0, layout.targetWidth, layout.targetHeight);
+    return layout;
+  }
+
+  render(doc: PaintDocument, view: Rect, width: number, height: number, proof?: ColorProof, wideDisplay = false, activeLayer?: string | null) {
+    const { halo, padX, padY, targetWidth, targetHeight, scene } = this.prepareRender(doc, view, width, height, wideDisplay, true);
     let composed: Target;
-    gl.viewport(0, 0, targetWidth, targetHeight);
     if (scene) {
       composed = this.compose(doc.layers, scene, halo, activeLayer);
     } else {
@@ -1323,7 +1330,30 @@ export class CanvasRenderer {
     this.present(composed, { x: padX / targetWidth, y: padY / targetHeight, width: width / targetWidth, height: height / targetHeight },
       doc.frame, view, proof);
     this.exactViewport = this.composed ? { view, documentFrame: { ...doc.frame } } : undefined;
-    this.wideReadback = wide ? { target: composed, x: padX, y: padY, width, height } : undefined;
+    this.wideReadback = this.targetWide ? { target: composed, x: padX, y: padY, width, height } : undefined;
+  }
+
+  async renderP3Tile(doc: PaintDocument, tile: Rect, yieldWork: () => Promise<void>) {
+    const { width, height } = tile;
+    const { padX, padY, scene } = this.prepareRender(doc, tile, width, height, false, false);
+    this.releaseBackdrop();
+    this.resetComposition();
+    this.serial++;
+    const [active, spare] = this.targets!;
+    const pass: Pass = { active, spare };
+    this.clear(active);
+    if (scene) {
+      let deadline = performance.now() + viewportSliceMs;
+      for (let i = 0; i < doc.layers.length; i++) {
+        this.renderStackLayer(doc.layers[i], pass, scene, 1);
+        if (i + 1 < doc.layers.length && performance.now() >= deadline) {
+          await yieldWork();
+          deadline = performance.now() + viewportSliceMs;
+        }
+      }
+    }
+    this.evictInactiveResources();
+    this.wideReadback = { target: pass.active, x: padX, y: padY, width, height };
   }
 
   async readP3Into(image: Uint16Array, destinationWidth: number, atX: number, atY: number, yieldWork?: () => Promise<void>) {
@@ -1547,34 +1577,52 @@ export function exportWorkQueue(painting?: () => boolean) {
 export async function exportP3Pixels(doc: PaintDocument, frame: Rect = doc.frame, mask?: Mask, shared?: CanvasRenderer,
   painting?: () => boolean) {
   if (doc.workingSpace !== P3_16) throw new Error('此工程不是 Display P3 16 位。');
-  const { x, y, width, height } = frame;
+  const { width, height } = frame;
   const result = new Uint16Array(width * height * 4);
+  await readP3Bands(doc, frame, shared, painting,
+    (row, rows) => result.subarray(row * width * 4, (row + rows) * width * 4), mask);
+  return result;
+}
+
+export function streamP3Bands(doc: PaintDocument, frame: Rect, shared: CanvasRenderer, painting: (() => boolean) | undefined,
+  write: (data: Uint16Array<ArrayBuffer>) => Promise<void>, allocate: (words: number) => Uint16Array<ArrayBuffer>) {
+  return readP3Bands(doc, frame, shared, painting, (_, rows) => allocate(frame.width * rows * 4), undefined, write);
+}
+
+async function readP3Bands(doc: PaintDocument, frame: Rect, shared: CanvasRenderer | undefined, painting: (() => boolean) | undefined,
+  bandPixels: (row: number, rows: number) => Uint16Array<ArrayBuffer>, mask?: Mask,
+  write?: (data: Uint16Array<ArrayBuffer>) => Promise<void>) {
+  if (doc.workingSpace !== P3_16) throw new Error('此工程不是 Display P3 16 位。');
+  const { x, y, width, height } = frame;
   const renderer = shared ?? new CanvasRenderer(makeCanvas(1, 1));
-  const chunk = Math.min(painting ? 512 : 1024, renderer.maxTextureSize);
+  const chunk = Math.min(painting || write ? 512 : 1024, renderer.maxTextureSize);
   const queue = exportWorkQueue(painting);
   try {
     for (let row = 0; row < height; row += chunk) {
+      const rows = Math.min(chunk, height - row);
+      const result = bandPixels(row, rows);
       for (let col = 0; col < width; col += chunk) {
-        const tile = { x: x + col, y: y + row, width: Math.min(chunk, width - col), height: Math.min(chunk, height - row) };
-        renderer.render(doc, tile, tile.width, tile.height);
-        await renderer.readP3Into(result, width, col, row, painting ? queue.next : undefined);
+        const tile = { x: x + col, y: y + row, width: Math.min(chunk, width - col), height: rows };
+        if (write) await renderer.renderP3Tile(doc, tile, queue.next);
+        else renderer.render(doc, tile, tile.width, tile.height);
+        await renderer.readP3Into(result, width, col, 0, painting || write ? queue.next : undefined);
         if (mask) {
           const alpha = rasterMask16(mask, tile, tile.width, tile.height);
           for (let j = 0; j < tile.height; j++) {
             for (let i = 0; i < tile.width; i++) {
               const value = alpha[j * tile.width + i];
               if (value === U16_MAX) continue;
-              const from = ((row + j) * width + col + i) * 4;
+              const from = (j * width + col + i) * 4;
               for (let ch = 0; ch < 4; ch++) result[from + ch] = Math.round(result[from + ch] * value / U16_MAX);
             }
           }
         }
-        if (!painting && (col + chunk < width || row + chunk < height)) {
+        if (!painting && !write && (col + chunk < width || row + chunk < height)) {
           await queue.next();
         }
       }
+      if (write) await write(result);
     }
-    return result;
   } finally {
     queue.close();
     if (!shared) renderer.dispose();

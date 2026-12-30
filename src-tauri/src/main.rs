@@ -144,7 +144,7 @@ fn main() {
             save_stream::start_recovery_stream,
             save_stream::append_file_stream,
             save_stream::stage_file_stream_chunk,
-            save_stream::copy_file_stream_range,
+            save_stream::assemble_file_stream,
             save_stream::finish_file_stream,
             save_stream::cancel_file_stream,
             color::color_available,

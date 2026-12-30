@@ -199,6 +199,11 @@ function featherArea(region: Rect, width: number, height: number, feather: numbe
 // The halo keeps neighboring tiles in agreement. The hard coverage keeps feathering inside the outline.
 function featherCoverage(width: number, height: number, rx: number, ry: number, limit: number,
   read: (index: number) => number, write: (index: number, value: number) => void) {
+  for (const _ of featherSteps(width, height, rx, ry, limit, read, write)) { /* Complete the mask synchronously. */ }
+}
+
+function* featherSteps(width: number, height: number, rx: number, ry: number, limit: number,
+  read: (index: number) => number, write: (index: number, value: number) => void) {
   const w = width + 2 * rx;
   const h = height + 2 * ry;
   const horizontal = new Float32Array(width * h);
@@ -210,16 +215,29 @@ function featherCoverage(width: number, height: number, rx: number, ry: number, 
       horizontal[y * width + x] = total / (rx * 2 + 1);
       if (x + 1 < width) total += read(row + x + 2 * rx + 1) - read(row + x);
     }
+    if (y % 16 === 15) yield;
   }
-  for (let x = 0; x < width; x++) {
-    let total = 0;
-    for (let y = 0; y < ry * 2 + 1; y++) total += horizontal[y * width + x];
-    for (let y = 0; y < height; y++) {
-      const original = read((y + ry) * w + x + rx);
-      const density = total / ((ry * 2 + 1) * limit);
-      write(y * width + x, original * Math.max(0, Math.min(1, density * 2 - 1)));
-      if (y + 1 < height) total += horizontal[(y + 2 * ry + 1) * width + x] - horizontal[y * width + x];
+  // Keep one running sum per column, visiting adjacent samples in memory.
+  // Each sum still gets the same additions in the original order.
+  const window = 2 * ry + 1;
+  const vertical = new Float64Array(width);
+  for (let y = 0; y < window; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) vertical[x] += horizontal[row + x];
+    if (y % 16 === 15) yield;
+  }
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    const source = (y + ry) * w + rx;
+    const next = (y + window) * width;
+    for (let x = 0; x < width; x++) {
+      const density = vertical[x] / (window * limit);
+      write(row + x, read(source + x) * Math.max(0, Math.min(1, density * 2 - 1)));
     }
+    if (y + 1 < height) {
+      for (let x = 0; x < width; x++) vertical[x] += horizontal[next + x] - horizontal[row + x];
+    }
+    if (y % 16 === 15) yield;
   }
 }
 
@@ -348,6 +366,37 @@ export function rasterMask16(mask: Mask, region: Rect, width: number, height: nu
   const output = new Uint16Array(width * height);
   featherCoverage(width, height, rx, ry, U16_MAX, index => source[index],
     (index, value) => { output[index] = Math.round(value); });
+  return output;
+}
+
+export async function rasterMask16ForExport(mask: Mask, region: Rect, yieldWork: () => Promise<void>) {
+  const { width, height } = region;
+  const { padded, rx, ry } = featherArea(region, width, height, mask.feather ?? 0);
+  if ((!rx && !ry) || !intersection(mask, region)) return rasterMask16(mask, region, width, height);
+
+  const output = new Uint16Array(width * height);
+  async function render(steps: Iterable<void>) {
+    let deadline = performance.now() + 7;
+    for (const _ of steps) {
+      if (performance.now() < deadline) continue;
+      await yieldWork();
+      deadline = performance.now() + 7;
+    }
+  }
+  if (hasMask16(mask)) {
+    const source = hardCoverage16(mask, padded, width + 2 * rx, height + 2 * ry);
+    await render(featherSteps(width, height, rx, ry, U16_MAX, index => source[index],
+      (index, value) => { output[index] = Math.round(value); }));
+  } else {
+    const canvas = hardMask(mask, padded, width + 2 * rx, height + 2 * ry);
+    const source = context2D(canvas, true).getImageData(0, 0, canvas.width, canvas.height).data;
+    canvas.width = 1;
+    // Keep the same conversion as the 8-bit canvas path, including tie rounding.
+    const coverage = new Uint8ClampedArray(width * height);
+    await render(featherSteps(width, height, rx, ry, 255, index => source[index * 4 + 3],
+      (index, value) => { coverage[index] = value; }));
+    for (let i = 0; i < output.length; i++) output[i] = coverage[i] * 257;
+  }
   return output;
 }
 

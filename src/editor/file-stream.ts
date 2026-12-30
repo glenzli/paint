@@ -1,7 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 
 export const fileChunkBytes = 4 * 1024 * 1024;
-const copyBytes = 16 * 1024 * 1024;
 
 export interface FileTicket { id: number; name: string }
 export interface ReadTicket extends FileTicket { length: number }
@@ -58,23 +57,16 @@ function filePacket(ticket: FileTicket) {
 }
 
 export function stagedFileStream(ticket: FileTicket) {
-  const packet = filePacket(ticket);
   return {
-    stage: async (bytes: Uint8Array<ArrayBuffer>) => invoke<number>('stage_file_stream_chunk', await packet(bytes)),
-    async finish(parts: StagedPart[]) {
-      for (const part of parts) {
-        if (part instanceof Uint8Array) {
-          for (let start = 0; start < part.length; start += fileChunkBytes) {
-            await invoke('append_file_stream', await packet(part.subarray(start, start + fileChunkBytes)));
-          }
-        } else {
-          for (let copied = 0; copied < part.size; copied += copyBytes) {
-            await invoke('copy_file_stream_range', { id: ticket.id, offset: part.offset + copied,
-              length: Math.min(copyBytes, part.size - copied) });
-          }
-        }
-      }
-      await invoke('finish_file_stream', { id: ticket.id });
+    stage(bytes: Uint8Array<ArrayBuffer>) {
+      const data = new Uint8Array(4 + bytes.length);
+      new DataView(data.buffer).setUint32(0, ticket.id, true);
+      data.set(bytes, 4);
+      return invoke<number>('stage_file_stream_chunk', data.buffer);
+    },
+    finish(parts: StagedPart[]) {
+      return invoke('assemble_file_stream', { id: ticket.id, parts: parts.map(part => part instanceof Uint8Array
+        ? { kind: 'bytes', bytes: Array.from(part) } : { kind: 'range', ...part }) });
     },
   };
 }
