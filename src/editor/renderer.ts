@@ -1725,20 +1725,36 @@ function renderSample(renderer: CanvasRenderer, doc: PaintDocument, region: Rect
   return drawSample(renderer, doc, region, Math.max(1, Math.round(region.width * scale)), Math.max(1, Math.round(region.height * scale)), background);
 }
 
+function codexCrop(renderer: CanvasRenderer, doc: PaintDocument, selection: Mask) {
+  const detail = renderSample(renderer, doc, selection, 1000, '#eeeeef').canvas;
+  if (selection.edits) {
+    const selected = rasterMask(selection, selection, detail.width, detail.height, 0);
+    const ctx = context2D(detail);
+    ctx.globalCompositeOperation = 'destination-in';
+    ctx.drawImage(selected, 0, 0);
+    ctx.globalCompositeOperation = 'destination-over';
+    ctx.fillStyle = '#dedfe2';
+    ctx.fillRect(0, 0, detail.width, detail.height);
+  }
+  return detail;
+}
+
+export async function captureCodexRegion(doc: PaintDocument, selection: Mask | null) {
+  const renderer = new CanvasRenderer(makeCanvas(1, 1));
+  try {
+    const image = selection ? codexCrop(renderer, doc, selection) : renderSample(renderer, doc, doc.frame, 960, '#eeeeef').canvas;
+    try { return await encodeCanvas(image); }
+    finally { image.width = 1; }
+  } finally {
+    renderer.dispose();
+  }
+}
+
 export async function captureCanvas(doc: PaintDocument, selection: Mask | null) {
   const renderer = new CanvasRenderer(makeCanvas(1, 1));
   try {
     const overview = renderSample(renderer, doc, doc.frame, 960, '#eeeeef').canvas;
-    const detail = selection ? renderSample(renderer, doc, selection, 1000, '#eeeeef').canvas : null;
-    if (detail && selection?.edits) {
-      const selected = rasterMask(selection, selection, detail.width, detail.height, 0);
-      const ctx = context2D(detail);
-      ctx.globalCompositeOperation = 'destination-in';
-      ctx.drawImage(selected, 0, 0);
-      ctx.globalCompositeOperation = 'destination-over';
-      ctx.fillStyle = '#dedfe2';
-      ctx.fillRect(0, 0, detail.width, detail.height);
-    }
+    const detail = selection ? codexCrop(renderer, doc, selection) : null;
     const [canvas, crop] = await Promise.all([encodeCanvas(overview), detail ? encodeCanvas(detail) : null]);
     return { canvas, crop };
   } finally {
