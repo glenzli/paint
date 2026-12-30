@@ -10,6 +10,7 @@ export const adjustmentFragment = [
   String.raw`
 precision highp float;
 precision highp int;
+precision highp sampler2D;
 precision highp sampler3D;
 in vec2 uv;
 out vec4 pixel;
@@ -20,11 +21,12 @@ uniform vec4 p[10];
 uniform float opacity, feather;
 uniform bool masked;
 uniform int effect;
+uniform vec3 workingLuma;
 
 ${maskSampling}
 ${blendColorGlsl}
 
-float luma(vec3 c) { return dot(c, vec3(.2126, .7152, .0722)); }
+float luma(vec3 c) { return dot(c, workingLuma); }
 
 vec3 linearize(vec3 c) {
   return mix(c / 12.92, pow((c + .055) / 1.055, vec3(2.4)), step(vec3(.04045), c));

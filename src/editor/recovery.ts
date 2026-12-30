@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { readFileStream, writeFileStream, type FileTicket, type ReadTicket } from './file-stream';
 import { decodeProject, encodeProject } from './project';
 import { type EditorSnapshot, type EditorStore } from './store';
 
@@ -11,17 +12,18 @@ const draftMagic = 0x50524431;
 type RecoveryStatus = { state: 'idle' | 'pending' | 'writing' | 'saved' } | { state: 'error'; message: string };
 
 export async function readRecovery() {
-  const bytes = await invoke<ArrayBuffer>('read_recovery');
-  if (!bytes.byteLength) return null;
-  if (bytes.byteLength < headerBytes) throw new Error('自动保存副本不完整。');
-  const header = new DataView(bytes);
+  const ticket = await invoke<ReadTicket | null>('read_recovery');
+  if (!ticket) return null;
+  const blob = await readFileStream(ticket);
+  if (blob.size < headerBytes) throw new Error('自动保存副本不完整。');
+  const header = new DataView(await blob.slice(0, headerBytes).arrayBuffer());
   const length = header.getUint16(4, true);
   const start = headerBytes + length;
-  if (header.getUint32(0) !== draftMagic || length > maxLayerId || start >= bytes.byteLength) {
+  if (header.getUint32(0) !== draftMagic || length > maxLayerId || start >= blob.size) {
     throw new Error('自动保存副本格式无效。');
   }
-  const selectedId = new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(bytes, headerBytes, length));
-  const doc = await decodeProject(new Blob([new Uint8Array(bytes, start)]));
+  const selectedId = new TextDecoder('utf-8', { fatal: true }).decode(await blob.slice(headerBytes, start).arrayBuffer());
+  const doc = await decodeProject(blob.slice(start));
   return { doc, selectedId: selectedId || null };
 }
 
@@ -32,11 +34,11 @@ async function encodeRecovery(snapshot: EditorSnapshot) {
   const header = new DataView(new ArrayBuffer(headerBytes));
   header.setUint32(0, draftMagic);
   header.setUint16(4, layerId.byteLength, true);
-  return new Blob([header.buffer, layerId, project]).arrayBuffer();
+  return new Blob([header.buffer, layerId, project]);
 }
 
 function revision(snapshot: EditorSnapshot) {
-  return snapshot.dirty ? JSON.stringify([snapshot.doc.id, snapshot.version, snapshot.selectedId]) : null;
+  return snapshot.dirty ? JSON.stringify([snapshot.doc.id, snapshot.version, snapshot.planVersion, snapshot.selectedId]) : null;
 }
 
 export class ProjectRecovery {
@@ -45,7 +47,6 @@ export class ProjectRecovery {
   private written: string | null = null;
   private failedOn: EditorSnapshot | null = null;
   private capturingGesture = false;
-  private gestureVersion = 0;
   private replacing = false;
   private pendingSince: number | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -92,7 +93,6 @@ export class ProjectRecovery {
   gesture(active: boolean) {
     if (active === this.capturingGesture) return;
     this.capturingGesture = active;
-    this.gestureVersion += 1;
     this.schedule();
   }
 
@@ -138,16 +138,16 @@ export class ProjectRecovery {
 
   private async persist(snapshot: EditorSnapshot) {
     const key = revision(snapshot);
-    const gestureVersion = this.gestureVersion;
     this.report({ state: 'writing' });
     try {
       if (key === null) {
         await invoke('clear_recovery');
       } else {
-        const bytes = await encodeRecovery(snapshot);
-        // Raster tiles are mutable until the brush gesture commits.
-        if (!this.active || this.replacing || gestureVersion !== this.gestureVersion || snapshot !== this.editor.getSnapshot()) return false;
-        await invoke('write_recovery', bytes);
+        const blob = await encodeRecovery(snapshot);
+        // Keeping this committed revision lets the next draft catch up with strokes made during the write.
+        if (!this.active || this.replacing) return false;
+        const ticket = await invoke<FileTicket>('start_recovery_stream');
+        await writeFileStream(ticket, blob);
       }
       this.written = key;
       this.hasDraft = key !== null;

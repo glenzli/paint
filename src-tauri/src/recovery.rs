@@ -1,22 +1,23 @@
 use std::{
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Seek},
     path::PathBuf,
 };
 
 use tauri::{
-    ipc::{InvokeBody, Request, Response},
+    ipc::{InvokeBody, Request},
     AppHandle, Manager,
 };
 
-use crate::{write_atomically, MAX_FILE_BYTES};
+use crate::{read_stream, write_atomically, MAX_FILE_BYTES, MAX_PROJECT_BYTES};
 
 const MAGIC: &[u8; 4] = b"PRD1";
 const HEADER: usize = 6;
 const MAX_LAYER_ID: usize = 1024;
-const MAX_PACKET: usize = HEADER + MAX_LAYER_ID + MAX_FILE_BYTES;
+pub(super) const MAX_PACKET: usize = HEADER + MAX_LAYER_ID + MAX_PROJECT_BYTES;
+pub(super) const MAX_PREFIX: usize = HEADER + MAX_LAYER_ID + 8;
 
-fn draft_path(app: &AppHandle) -> Result<PathBuf, String> {
+pub(super) fn draft_path(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
         .map(|directory| directory.join("recovery").join("latest.paintdraft"))
@@ -24,7 +25,11 @@ fn draft_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn validate(bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() < HEADER || bytes.len() > MAX_PACKET || !bytes.starts_with(MAGIC) {
+    validate_prefix(bytes, bytes.len())
+}
+
+pub(super) fn validate_prefix(bytes: &[u8], total: usize) -> Result<(), String> {
+    if bytes.len() < HEADER || total > MAX_PACKET || !bytes.starts_with(MAGIC) {
         return Err("自动保存副本格式无效。".into());
     }
     let id_length = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
@@ -33,7 +38,7 @@ fn validate(bytes: &[u8]) -> Result<(), String> {
         return Err("自动保存副本不完整。".into());
     }
     if std::str::from_utf8(&bytes[HEADER..project_start]).is_err()
-        || bytes.len() - project_start > MAX_FILE_BYTES
+        || total - project_start > MAX_PROJECT_BYTES
         || !bytes[project_start..].starts_with(b"PNT1")
     {
         return Err("自动保存副本中的项目无效。".into());
@@ -42,22 +47,21 @@ fn validate(bytes: &[u8]) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn read_recovery(app: AppHandle) -> Result<Response, String> {
+pub async fn read_recovery(app: AppHandle) -> Result<Option<read_stream::Ticket>, String> {
     let path = draft_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let file = match File::open(path) {
+        let mut file = match File::open(path) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Response::new(Vec::<u8>::new()));
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
-        let mut bytes = Vec::new();
-        file.take(MAX_PACKET as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        validate(&bytes)?;
-        Ok(Response::new(bytes))
+        let total = usize::try_from(file.metadata().map_err(|error| error.to_string())?.len())
+            .map_err(|_| "自动保存副本太大。")?;
+        let mut prefix = vec![0; total.min(MAX_PREFIX)];
+        file.read_exact(&mut prefix).map_err(|error| error.to_string())?;
+        validate_prefix(&prefix, total)?;
+        file.rewind().map_err(|error| error.to_string())?;
+        read_stream::start(&app, file, "latest.paintdraft".into(), MAX_PACKET).map(Some)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -68,6 +72,9 @@ pub async fn write_recovery(app: AppHandle, request: Request<'_>) -> Result<(), 
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("需要自动保存的二进制项目。".into());
     };
+    if bytes.len() > HEADER + MAX_LAYER_ID + MAX_FILE_BYTES {
+        return Err("请分块写入大型自动保存副本。".into());
+    }
     validate(bytes)?;
     let path = draft_path(&app)?;
     let bytes = bytes.to_vec();

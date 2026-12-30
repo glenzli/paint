@@ -1,22 +1,28 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod codex;
+mod color;
 mod local_repair;
+mod read_stream;
 mod recovery;
+mod save_stream;
 mod subject_selection;
 
 use std::{
     fs::File,
-    io::{self, Read, Write},
-    path::Path,
+    io::{self, Write},
+    path::{Path, PathBuf},
 };
 use tauri::{
-    ipc::{InvokeBody, Request, Response},
+    ipc::{InvokeBody, Request},
     AppHandle,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 const MAX_FILE_BYTES: usize = 512 * 1024 * 1024;
+const MAX_PROJECT_BYTES: usize = 4 * 1024 * 1024 * 1024;
+const MAX_PSB_BYTES: usize = 4 * 1024 * 1024 * 1024;
+const MAX_IMAGE_PIXELS: usize = 64_000_000;
 const IMAGES: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "avif", "bmp", "gif", "tif", "tiff",
 ];
@@ -33,32 +39,35 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[tauri::command]
-async fn open_file(app: AppHandle, kind: String) -> Result<Response, String> {
+async fn open_file(app: AppHandle, kind: String) -> Result<Option<read_stream::Ticket>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let dialog = app.dialog().file();
         let dialog = match kind.as_str() {
             "image" => dialog.add_filter("图片", IMAGES),
             "proposal" => dialog.add_filter("画布提案", &["json"]),
             "lut" => dialog.add_filter("三维颜色查找表", &["cube"]),
-            _ => dialog.add_filter("Paint 项目与图片", &[&["paintdoc"], IMAGES].concat()),
+            "icc" => dialog.add_filter("印刷 ICC 配置档", &["icc", "icm"]),
+            _ => dialog.add_filter(
+                "Paint 项目、分层文件与图片",
+                &[&["paint", "ora", "psd", "psb"], IMAGES].concat(),
+            ),
         };
         let Some(path) = dialog.blocking_pick_file() else {
-            return Ok(Response::new(Vec::<u8>::new()));
+            return Ok(None);
         };
         let path = path.into_path().map_err(|error| error.to_string())?;
-        let name = path.file_name().ok_or("文件名无效")?.to_string_lossy();
-        let name_length = u16::try_from(name.len()).map_err(|_| "文件名过长")?;
+        let name = path.file_name().ok_or("文件名无效")?.to_string_lossy().into_owned();
+        let limit = if kind == "icc" {
+            color::MAX_ICC_BYTES
+        } else if kind == "document" && path.extension().is_some_and(|value| value.eq_ignore_ascii_case("psb")) {
+            MAX_PSB_BYTES
+        } else if kind == "document" && path.extension().is_some_and(|value| value.eq_ignore_ascii_case("paint")) {
+            MAX_PROJECT_BYTES
+        } else {
+            MAX_FILE_BYTES
+        };
         let file = File::open(&path).map_err(|error| error.to_string())?;
-        let mut packet = Vec::new();
-        packet.extend_from_slice(&name_length.to_le_bytes());
-        packet.extend_from_slice(name.as_bytes());
-        file.take(MAX_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut packet)
-            .map_err(|error| error.to_string())?;
-        if packet.len() - 2 - name.len() > MAX_FILE_BYTES {
-            return Err("文件超过 512 MB".into());
-        }
-        Ok(Response::new(packet))
+        read_stream::start(&app, file, name, limit).map(Some)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -76,27 +85,14 @@ async fn save_file(app: AppHandle, request: Request<'_>) -> Result<Option<String
     let name = std::str::from_utf8(raw.get(2..name_end).ok_or("文件名数据不完整")?)
         .map_err(|error| error.to_string())?
         .replace(['/', '\\', '\0'], "-");
-    let (description, extension) = match name.rsplit_once('.').map(|(_, ext)| ext) {
-        Some("paintdoc") => ("Paint 项目", "paintdoc"),
-        Some("png") => ("PNG 图片", "png"),
-        Some("jpg") => ("JPEG 图片", "jpg"),
-        _ => return Err("文件扩展名无效".into()),
-    };
     let bytes = raw.get(name_end..).ok_or("文件内容不完整")?.to_vec();
     if bytes.is_empty() || bytes.len() > MAX_FILE_BYTES {
         return Err("文件数据大小无效".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(path) = app
-            .dialog()
-            .file()
-            .set_file_name(name)
-            .add_filter(description, &[extension])
-            .blocking_save_file()
-        else {
+        let Some(path) = file_destination(&app, name)? else {
             return Ok(None);
         };
-        let path = path.into_path().map_err(|error| error.to_string())?;
         let saved_name = path
             .file_name()
             .ok_or("文件名无效")?
@@ -109,15 +105,56 @@ async fn save_file(app: AppHandle, request: Request<'_>) -> Result<Option<String
     .map_err(|error| error.to_string())?
 }
 
+fn file_destination(app: &AppHandle, name: String) -> Result<Option<PathBuf>, String> {
+    let name = name.replace(['/', '\\', '\0'], "-");
+    let (description, extension) = match name.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("paint") => ("Paint 项目", "paint"),
+        Some("ora") => ("OpenRaster 分层图像", "ora"),
+        Some("psd") => ("Photoshop 分层图像", "psd"),
+        Some("psb") => ("Photoshop 大型文档", "psb"),
+        Some("png") => ("PNG 图片", "png"),
+        Some("jpg") => ("JPEG 图片", "jpg"),
+        _ => return Err("文件扩展名无效".into()),
+    };
+    app.dialog()
+        .file()
+        .set_file_name(name)
+        .add_filter(description, &[extension])
+        .blocking_save_file()
+        .map(|path| path.into_path().map_err(|error| error.to_string()))
+        .transpose()
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(codex::CodexSessions::default())
         .manage(local_repair::RepairJobs::default())
         .manage(subject_selection::SubjectJobs::default())
+        .manage(color::DecodedImages::default())
+        .manage(read_stream::Streams::default())
+        .manage(save_stream::Streams::default())
         .invoke_handler(tauri::generate_handler![
             open_file,
+            read_stream::read_file_stream_chunk,
+            read_stream::read_file_stream_range,
+            read_stream::close_file_read,
             save_file,
+            save_stream::start_file_stream,
+            save_stream::start_recovery_stream,
+            save_stream::append_file_stream,
+            save_stream::stage_file_stream_chunk,
+            save_stream::copy_file_stream_range,
+            save_stream::finish_file_stream,
+            save_stream::cancel_file_stream,
+            color::color_available,
+            color::display_p3_profile,
+            color::prepare_color_proof,
+            color::export_color_tiff,
+            color::decode_p3_image,
+            color::read_p3_pixels_chunk,
+            color::close_p3_pixels,
+            color::export_p3_image,
             confirm_discard,
             recovery::read_recovery,
             recovery::write_recovery,

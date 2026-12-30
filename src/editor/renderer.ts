@@ -1,18 +1,136 @@
 import { adjustmentFragment } from './adjustment-shader';
 import { detailRadius } from './adjustments';
 import { blendCode } from './blend';
+import { type ColorProof } from './color';
 import { type Cube } from './cube';
 import { curveResolution, curveTable, type Curves } from './curves';
-import { layerMask, type AdjustmentLayer, type PaintDocument, type RasterLayer } from './document';
+import { layerMask, type AdjustmentLayer, type ClipTarget, type Layer, type PaintDocument, type RasterLayer, type TextLayer } from './document';
 import { effectCodes, loadEffectUniforms } from './effect-uniforms';
-import { bounds, corners, intersection, pixelRect, toLocal, toWorld, type Rect } from './geometry';
-import { clipMask, rasterMask, type Mask } from './mask';
-import { context2D, encodeCanvas, makeCanvas, type RasterTile } from './raster';
-import { rasterFragment, rasterVertex, screenFragment, screenVertex } from './shaders';
+import { bounds, clamp, corners, intersection, pixelRect, placementScale, toLocal, toWorld, union, type Point, type Rect } from './geometry';
+import { findLayer, listLayers } from './layers';
+import { clipMask, hasMask16, prepareMaskPages, rasterMask, rasterMask16, type Mask } from './mask';
+import { context2D, encodeCanvas, makeCanvas, previewP3Tile, type RasterSurface, type RasterTile } from './raster';
+import { layerCompositeFragment, rasterFragment, rasterVertex, screenFragment, screenVertex } from './shaders';
+import { textBounds, textImage, textPoint } from './text';
+import { P3_16, U16_MAX, type RGB16 } from './wide-color';
 
 interface Target { texture: WebGLTexture; framebuffer: WebGLFramebuffer }
-interface CachedTexture { texture: WebGLTexture; revision: number; drawn: number }
-interface Coverage { texture: WebGLTexture; key: string; region: Rect; drawn: number }
+interface Pass { active: Target; spare?: Target }
+interface Scene {
+  view: Rect;
+  clipped: Rect;
+  scissor: Rect;
+  region?: Rect;
+  fullClip?: Rect;
+}
+type TextureSource = HTMLCanvasElement | RasterTile;
+interface CachedResource { texture: WebGLTexture; drawn: number; bytes: number }
+interface CachedTexture extends CachedResource { revision: number }
+interface Coverage extends CachedResource {
+  key: string;
+  pages?: Set<number>;
+  pageSource?: ReturnType<typeof prepareMaskPages>;
+}
+interface MaskUniforms {
+  enabled: WebGLUniformLocation | null;
+  red: WebGLUniformLocation | null;
+  region: WebGLUniformLocation | null;
+}
+interface Backdrop {
+  target: Target;
+  key: string;
+  layers: Layer[];
+  surfaces: { surface: RasterSurface; generation: number }[];
+}
+interface ArtworkState {
+  layers: Layer[];
+  rasters: { layer: RasterLayer; generation: number }[];
+}
+interface ComposedFrame extends ArtworkState {
+  target: Target;
+  view: Rect;
+  key: string;
+  screenReads: number;
+}
+interface Overview extends ArtworkState {
+  target: Target;
+  view: Rect;
+  documentFrame: Rect;
+}
+interface ProgressiveFrame extends ComposedFrame {
+  cameraView: Rect;
+  documentFrame: Rect;
+  scene: Scene;
+  padX: number;
+  padY: number;
+  marginX: number;
+  marginY: number;
+  tiles: Rect[];
+  pending: Set<Rect>;
+}
+
+const maxBackdropBytes = 128 * 1024 * 1024;
+const maxRegionalTextureBytes = 48 * 1024 * 1024;
+const overviewEdge = 768;
+const viewportTileEdge = 512;
+const viewportSliceMs = 7;
+const maskPageEdge = 256;
+const maxMaskPageSourceBytes = 64 * 1024 * 1024;
+
+function sameRect(a: Rect, b: Rect) {
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
+function contains(outer: Rect, inner: Rect) {
+  return inner.x >= outer.x && inner.y >= outer.y && inner.x + inner.width <= outer.x + outer.width
+    && inner.y + inner.height <= outer.y + outer.height;
+}
+
+function textureRegion(view: Rect, source: Rect): Rect {
+  return { x: (view.x - source.x) / source.width, y: (source.y + source.height - view.y - view.height) / source.height,
+    width: view.width / source.width, height: view.height / source.height };
+}
+
+function sameLayers(previous: Layer[], current: Layer[]) {
+  return previous.length === current.length && previous.every((layer, i) => layer === current[i]);
+}
+
+function unchangedArtwork(state: ArtworkState, doc: PaintDocument) {
+  return sameLayers(state.layers, doc.layers) && state.rasters.every(({ layer, generation }) => layer.surface.generation === generation);
+}
+
+function pad(rect: Rect, x: number, y: number): Rect {
+  return { x: rect.x - x, y: rect.y - y, width: rect.width + 2 * x, height: rect.height + 2 * y };
+}
+
+function previewStep(scale: number) {
+  return scale <= .125 ? 8 : scale <= .25 ? 4 : scale <= .5 ? 2 : 1;
+}
+
+function drawn(layer: Layer) {
+  return layer.visible && layer.opacity > 0;
+}
+
+function stackHalo(layers: readonly Layer[]): number {
+  let radius = 0;
+  for (const layer of layers) {
+    if (!drawn(layer)) continue;
+    if (layer.kind === 'adjustment') {
+      radius += detailRadius(layer.effect);
+      continue;
+    }
+    const clips = layer.clipped ? stackHalo(layer.clipped) : 0;
+    const children = layer.kind === 'group' ? stackHalo(layer.children) : 0;
+    radius = layer.kind === 'group' && layer.isolation === 'auto' && !clips
+      ? radius + children : Math.max(radius, clips + children);
+  }
+  return radius;
+}
+
+function needsIsolation(layers: readonly Layer[]): boolean {
+  return layers.some(layer => drawn(layer) && (layer.kind === 'adjustment' || blendCode(layer.blendMode) !== 0 ||
+    (layer.kind === 'group' && layer.isolation === 'auto' && needsIsolation(layer.children))));
+}
 
 function required<T>(resource: T | null): T {
   if (!resource) throw new Error('图形资源分配失败。');
@@ -36,40 +154,104 @@ function program(gl: WebGL2RenderingContext, vertex: string, fragment: string) {
 
 export class CanvasRenderer {
   private gl: WebGL2RenderingContext;
+  private backdrop?: Backdrop;
+  private composed?: ComposedFrame;
+  private progressive?: ProgressiveFrame;
+  private exactViewport?: { view: Rect; documentFrame: Rect };
+  private overview?: Overview;
+  private cameraPreviewActive = false;
+  private damageBackup?: { target: Target; width: number; height: number };
+  private drawingRegion = false;
+  private regionalTextureBytes = 0;
   private rasterProgram: WebGLProgram;
+  private rasterView: WebGLUniformLocation | null;
+  private rasterOpacity: WebGLUniformLocation | null;
   private rasterBlend: WebGLUniformLocation | null;
+  private rasterConversion: WebGLUniformLocation | null;
+  private adjustmentLuma: WebGLUniformLocation | null;
   private adjustmentProgram: WebGLProgram;
   private adjustmentLocations: Record<'view' | 'region' | 'p' | 'opacity' | 'feather' | 'masked' | 'effect' | 'blend', WebGLUniformLocation | null>;
   private effectParameters = new Float32Array(40);
   private outputProgram: WebGLProgram;
   private outputRegion: WebGLUniformLocation | null;
+  private outputPreview: WebGLUniformLocation | null;
+  private outputHasOverview: WebGLUniformLocation | null;
+  private outputOverviewRegion: WebGLUniformLocation | null;
+  private outputProofEdge: WebGLUniformLocation | null;
+  private outputProofBounds: WebGLUniformLocation | null;
+  private outputConvert: WebGLUniformLocation | null;
+  private proofTexture?: { proof: ColorProof; texture: WebGLTexture };
+  private compositeProgram: WebGLProgram;
+  private compositeBlend: WebGLUniformLocation | null;
+  private compositeOpacity: WebGLUniformLocation | null;
+  private compositeReplaceBackdrop: WebGLUniformLocation | null;
   private geometry: WebGLBuffer;
   private rasterArray: WebGLVertexArrayObject;
   private screenArray: WebGLVertexArrayObject;
   private positions = new Float32Array(16);
-  private textures = new Map<HTMLImageElement | RasterTile, CachedTexture>();
+  private textures = new Map<TextureSource, CachedTexture>();
   private masks = new Map<Mask, Coverage>();
+  private maskUniforms = new Map<WebGLProgram, MaskUniforms>();
   private curveTexture: WebGLTexture;
   private currentCurves: Curves | null = null;
   private curveTables = new WeakMap<Curves, Float32Array<ArrayBuffer>>();
   private emptyLookup: WebGLTexture;
-  private lookups = new Map<Cube, CachedTexture>();
+  private lookups = new Map<Cube, CachedResource>();
   private serial = 0;
+  private documentId: string | undefined;
   private targets: [Target, Target] | null = null;
+  private scratch: Target[] = [];
   private targetWidth = 0;
   private targetHeight = 0;
+  private targetWide = false;
+  private wideReadback?: { target: Target; x: number; y: number; width: number; height: number };
+  private readbackPixels?: Float32Array<ArrayBuffer>;
+  private readbackBuffer?: WebGLBuffer;
+  private readbackBufferBytes = 0;
+  private uploadPixels?: Uint16Array<ArrayBuffer>;
+  private previewScale = 1;
+  private readonly norm16: { R16_EXT: number; RGB16_EXT: number; RGBA16_EXT: number } | null;
+  private readonly floatComposite: boolean;
+  private readonly floatLinear: boolean;
+  readonly supportsWide: boolean;
   readonly maxTextureSize: number;
 
-  constructor(readonly canvas: HTMLCanvasElement) {
+  constructor(readonly canvas: HTMLCanvasElement, private inactiveTextureBudget = 0) {
     const gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false });
     if (!gl) throw new Error('当前窗口无法启用 WebGL2。');
     this.gl = gl;
+    this.norm16 = gl.getExtension('EXT_texture_norm16');
+    this.floatComposite = Boolean(gl.getExtension('EXT_color_buffer_float') && gl.getExtension('EXT_float_blend'));
+    this.floatLinear = Boolean(gl.getExtension('OES_texture_float_linear'));
+    this.supportsWide = Boolean(this.norm16 && this.floatComposite);
+    if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = 'srgb';
+    if ('unpackColorSpace' in gl) gl.unpackColorSpace = 'srgb';
     this.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
     this.rasterProgram = program(gl, rasterVertex, rasterFragment);
+    this.rasterView = gl.getUniformLocation(this.rasterProgram, 'view');
+    this.rasterOpacity = gl.getUniformLocation(this.rasterProgram, 'opacity');
     this.rasterBlend = gl.getUniformLocation(this.rasterProgram, 'layerBlend');
+    this.rasterConversion = gl.getUniformLocation(this.rasterProgram, 'sourceConversion');
     this.adjustmentProgram = program(gl, screenVertex, adjustmentFragment);
+    this.adjustmentLuma = gl.getUniformLocation(this.adjustmentProgram, 'workingLuma');
     this.outputProgram = program(gl, screenVertex, screenFragment);
     this.outputRegion = gl.getUniformLocation(this.outputProgram, 'outputRegion');
+    this.outputPreview = gl.getUniformLocation(this.outputProgram, 'cameraPreview');
+    this.outputHasOverview = gl.getUniformLocation(this.outputProgram, 'hasOverview');
+    this.outputOverviewRegion = gl.getUniformLocation(this.outputProgram, 'overviewRegion');
+    this.outputProofEdge = gl.getUniformLocation(this.outputProgram, 'proofEdge');
+    this.outputProofBounds = gl.getUniformLocation(this.outputProgram, 'proofBounds');
+    this.outputConvert = gl.getUniformLocation(this.outputProgram, 'convertToSrgb');
+    gl.useProgram(this.outputProgram);
+    gl.uniform1i(gl.getUniformLocation(this.outputProgram, 'proofLookup'), 5);
+    gl.uniform1i(gl.getUniformLocation(this.outputProgram, 'overview'), 6);
+    this.compositeProgram = program(gl, screenVertex, layerCompositeFragment);
+    this.compositeBlend = gl.getUniformLocation(this.compositeProgram, 'layerBlend');
+    this.compositeOpacity = gl.getUniformLocation(this.compositeProgram, 'opacity');
+    this.compositeReplaceBackdrop = gl.getUniformLocation(this.compositeProgram, 'replaceBackdrop');
+    gl.useProgram(this.compositeProgram);
+    gl.uniform1i(gl.getUniformLocation(this.compositeProgram, 'coverage'), 3);
+    gl.uniform1i(gl.getUniformLocation(this.compositeProgram, 'backdrop'), 4);
     const location = (name: string) => gl.getUniformLocation(this.adjustmentProgram, name);
     this.adjustmentLocations = {
       view: location('view'), region: location('region'), p: location('p[0]'), opacity: location('opacity'),
@@ -118,7 +300,12 @@ export class CanvasRenderer {
   private target(width: number, height: number): Target {
     const gl = this.gl;
     const texture = this.texture();
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    if (this.targetWide && !this.floatLinear) {
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    }
+    gl.texImage2D(gl.TEXTURE_2D, 0, this.targetWide ? gl.RGBA32F : gl.RGBA8, width, height, 0, gl.RGBA,
+      this.targetWide ? gl.FLOAT : gl.UNSIGNED_BYTE, null);
     const framebuffer = required(gl.createFramebuffer());
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
@@ -130,11 +317,11 @@ export class CanvasRenderer {
     return { framebuffer, texture };
   }
 
-  private resize(width: number, height: number, canvasWidth: number, canvasHeight: number) {
+  private resize(width: number, height: number, canvasWidth: number, canvasHeight: number, preserve?: Target) {
     if (this.canvas.width !== canvasWidth) this.canvas.width = canvasWidth;
     if (this.canvas.height !== canvasHeight) this.canvas.height = canvasHeight;
     if (width === this.targetWidth && height === this.targetHeight) return;
-    this.releaseTargets();
+    this.releaseTargets(preserve);
     const first = this.target(width, height);
     try {
       this.targets = [first, this.target(width, height)];
@@ -147,87 +334,175 @@ export class CanvasRenderer {
     this.targetHeight = height;
   }
 
-  private releaseTargets() {
+  private releaseTargets(preserve?: Target) {
+    this.releaseBackdrop();
+    this.resetComposition();
+    this.releaseScratch();
     for (const target of this.targets ?? []) {
-      this.gl.deleteFramebuffer(target.framebuffer);
-      this.gl.deleteTexture(target.texture);
+      if (target !== preserve) this.deleteTarget(target);
     }
     this.targets = null;
     this.targetWidth = 0;
     this.targetHeight = 0;
+    this.wideReadback = undefined;
   }
 
-  private sourceTexture(source: HTMLImageElement | RasterTile) {
+  private deleteTarget(target: Target) {
+    this.gl.deleteFramebuffer(target.framebuffer);
+    this.gl.deleteTexture(target.texture);
+  }
+
+  private releaseScratch() {
+    for (const target of this.scratch) {
+      this.gl.deleteFramebuffer(target.framebuffer);
+      this.gl.deleteTexture(target.texture);
+    }
+    this.scratch = [];
+  }
+
+  private releaseBackdrop() {
+    if (!this.backdrop) return;
+    this.gl.deleteFramebuffer(this.backdrop.target.framebuffer);
+    this.gl.deleteTexture(this.backdrop.target.texture);
+    this.backdrop = undefined;
+  }
+
+  private resetComposition() {
+    this.composed = undefined;
+    this.progressive = undefined;
+    this.exactViewport = undefined;
+    this.releaseMaskPageSources();
+    this.regionalTextureBytes = 0;
+    const backup = this.damageBackup;
+    if (backup) {
+      this.gl.deleteFramebuffer(backup.target.framebuffer);
+      this.gl.deleteTexture(backup.target.texture);
+      this.damageBackup = undefined;
+    }
+  }
+
+  private releaseOverview() {
+    if (!this.overview) return;
+    this.gl.deleteFramebuffer(this.overview.target.framebuffer);
+    this.gl.deleteTexture(this.overview.target.texture);
+    this.overview = undefined;
+  }
+
+  private sourceTexture(source: TextureSource) {
     const gl = this.gl;
-    const isImage = source instanceof HTMLImageElement;
-    const revision = isImage ? 0 : source.revision;
-    const pixels = isImage ? source : source.canvas;
+    const tile = 'revision' in source ? source : null;
+    const revision = tile?.revision ?? 0;
+    const p3 = tile?.kind === 'p3' ? tile : null;
+    gl.uniform1i(this.rasterConversion, Boolean(p3) === this.targetWide ? 0 : p3 ? -1 : 1);
     const cached = this.textures.get(source);
-    if (cached) {
+    if (cached?.revision === revision) {
       gl.bindTexture(gl.TEXTURE_2D, cached.texture);
-      if (cached.revision !== revision) {
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-        cached.revision = revision;
-      }
       cached.drawn = this.serial;
       return;
     }
-    if (isImage && (source.naturalWidth > this.maxTextureSize || source.naturalHeight > this.maxTextureSize)) {
+    const texture = cached?.texture ?? this.texture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    const { width, height } = tile?.rect ?? source as HTMLCanvasElement;
+    if (width > this.maxTextureSize || height > this.maxTextureSize) {
       throw new Error('这张图片超出当前设备支持的纹理尺寸。');
     }
-    const texture = this.texture();
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-    this.textures.set(source, { texture, revision, drawn: this.serial });
+    if (p3) {
+      if (!this.norm16) throw new Error('当前设备无法上传 16 位像素纹理。');
+      let pixels = p3.pixels;
+      if (p3.stride !== width) {
+        // A tile view on a full image includes the gaps between its rows. Upload only
+        // the tile's own pixels so WebKit need not copy those gaps between processes.
+        const row = width * 4;
+        const length = row * height;
+        if (!this.uploadPixels || this.uploadPixels.length < length) this.uploadPixels = new Uint16Array(length);
+        pixels = this.uploadPixels.subarray(0, length);
+        for (let y = 0; y < height; y++) {
+          const source = y * p3.stride * 4;
+          pixels.set(p3.pixels.subarray(source, source + row), y * row);
+        }
+      }
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      if (cached) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_SHORT, pixels);
+      else gl.texImage2D(gl.TEXTURE_2D, 0, this.norm16.RGBA16_EXT, width, height, 0, gl.RGBA, gl.UNSIGNED_SHORT, pixels);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    } else {
+      const pixels = tile?.kind === 'srgb' ? tile.canvas : source as HTMLCanvasElement;
+      if (cached) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    }
+    const bytes = width * height * (p3 ? 8 : 4);
+    if (!cached && this.drawingRegion) this.regionalTextureBytes += bytes;
+    this.textures.set(source, { texture, revision, drawn: this.serial, bytes });
   }
 
-  private quad(layer: RasterLayer, rect: Rect, uv: Rect) {
+  private quad(rect: Rect, uv: Rect, transform: (point: Point) => Point) {
     const gl = this.gl;
     const tex = corners(uv);
     corners(rect).forEach((point, index) => {
-      const world = toWorld(point, layer.placement, layer.surface);
+      const world = transform(point);
       this.positions.set([world.x, world.y, tex[index].x, tex[index].y], index * 4);
     });
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.positions);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  private drawRaster(layer: RasterLayer, view: Rect, clipped: Rect, backdrop: WebGLTexture | null) {
+  private beginPixels({ view, region }: Scene, opacity: number, blend: number, mask: Mask | null, backdrop: WebGLTexture | null) {
     const gl = this.gl;
-    const { surface, placement } = layer;
-    const local = bounds(corners(clipped).map(point => toLocal(point, placement, surface)));
-    if (!intersection(local, surface.bounds)) return;
-    const source = surface.source?.image;
-    const edited: RasterTile[] = [];
-    if (surface.edits.size) {
-      for (const key of surface.keys(local)) {
-        const tile = surface.edits.get(key);
-        if (tile) edited.push(tile);
-      }
-    }
-    if (!source && !edited.length) return;
     gl.useProgram(this.rasterProgram);
     gl.bindVertexArray(this.rasterArray);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.geometry);
-    gl.uniform4f(gl.getUniformLocation(this.rasterProgram, 'view'), view.x, view.y, view.width, view.height);
-    gl.uniform1f(gl.getUniformLocation(this.rasterProgram, 'opacity'), layer.opacity);
-    const mask = layerMask(layer);
-    if (mask && !intersection(mask, clipped)) return;
-    this.bindMask(this.rasterProgram, mask, view, mask?.feather ?? 0);
-    gl.uniform1i(this.rasterBlend, backdrop ? blendCode(layer.blendMode) : 0);
+    gl.uniform4f(this.rasterView, view.x, view.y, view.width, view.height);
+    gl.uniform1f(this.rasterOpacity, opacity);
+    this.bindMask(this.rasterProgram, mask, view, mask?.feather ?? 0, region);
+    gl.uniform1i(this.rasterBlend, blend);
     gl.activeTexture(gl.TEXTURE4);
     gl.bindTexture(gl.TEXTURE_2D, backdrop ?? this.curveTexture);
     if (backdrop) gl.disable(gl.BLEND);
     else gl.enable(gl.BLEND);
     gl.activeTexture(gl.TEXTURE0);
-    if (source) this.drawUnedited(layer, source, edited, local);
+  }
+
+  private drawRaster(layer: RasterLayer, { clipped, fullClip }: Scene, begin: (mask: Mask | null) => void) {
+    const { surface, placement } = layer;
+    const local = bounds(corners(clipped).map(point => toLocal(point, placement, surface)));
+    if (!intersection(local, surface.bounds)) return;
+    const original = surface.source;
+    const source = original?.kind === 'srgb' ? original.image : undefined;
+    const edited: RasterTile[] = [];
+    if (surface.edits.size || original?.kind === 'p3') {
+      // Preserve the original's quad boundaries while only drawing tiles that intersect the patch.
+      const tileArea = source && fullClip ? bounds(corners(fullClip).map(point => toLocal(point, placement, surface))) : local;
+      for (const key of surface.keys(tileArea)) {
+        const tile = surface.edits.get(key) ?? surface.sourceTile(key);
+        if (tile) edited.push(tile);
+      }
+    }
+    if (!source && !edited.length) return;
+    const mask = layerMask(layer);
+    if (mask && !intersection(mask, fullClip ?? clipped)) return;
+    begin(mask);
+    const transform = (point: Point) => toWorld(point, placement, surface);
+    if (source) this.drawUnedited(layer, source, edited, local, transform);
+    const step = previewStep(this.previewScale * placementScale(placement));
     for (const tile of edited) {
-      this.sourceTexture(tile);
-      this.quad(layer, tile.rect, { x: 0, y: 0, width: 1, height: 1 });
+      if (fullClip && !intersection(tile.rect, local)) continue;
+      this.sourceTexture(tile.kind === 'p3' && step > 1 ? previewP3Tile(tile, step) : tile);
+      this.quad(tile.rect, { x: 0, y: 0, width: 1, height: 1 }, transform);
     }
   }
 
+  private drawText(layer: TextLayer, { clipped, fullClip }: Scene, begin: (mask: Mask | null) => void) {
+    if (!layer.style.content || !intersection(textBounds(layer), clipped)) return;
+    const mask = layerMask(layer);
+    if (mask && !intersection(mask, fullClip ?? clipped)) return;
+    const { canvas, width, height } = textImage(layer.style);
+    begin(mask);
+    this.sourceTexture(canvas);
+    this.quad({ x: 0, y: 0, width, height }, { x: 0, y: 0, width: 1, height: 1 }, point => textPoint(layer, point));
+  }
+
   // Edited tiles replace the source there, including pixels made transparent by erasing.
-  private drawUnedited(layer: RasterLayer, source: HTMLImageElement, edited: readonly RasterTile[], visible: Rect) {
+  private drawUnedited(layer: RasterLayer, source: HTMLCanvasElement, edited: readonly RasterTile[], visible: Rect, transform: (point: Point) => Point) {
     const { width, height } = layer.surface;
     let sourceBound = false;
     const draw = (x: number, y: number, w: number, h: number) => {
@@ -237,7 +512,7 @@ export class CanvasRenderer {
         this.sourceTexture(source);
         sourceBound = true;
       }
-      this.quad(layer, rect, { x: x / width, y: y / height, width: w / width, height: h / height });
+      this.quad(rect, { x: x / width, y: y / height, width: w / width, height: h / height }, transform);
     };
     let top = 0;
     let index = 0;
@@ -256,10 +531,94 @@ export class CanvasRenderer {
     draw(0, top, width, height - top);
   }
 
-  private bindMask(shader: WebGLProgram, mask: Mask | null, view: Rect, feather: number) {
+  private uploadMask(mask: Mask, raster: Rect, width: number, height: number, feather: number, highPrecision: boolean) {
     const gl = this.gl;
+    if (highPrecision && this.norm16) {
+      const alpha = rasterMask16(mask, raster, width, height, feather);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, this.norm16.R16_EXT, width, height, 0, gl.RED, gl.UNSIGNED_SHORT, alpha);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    } else {
+      const image = rasterMask(mask, raster, width, height, feather);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+      image.width = 1;
+    }
+  }
+
+  private releaseMaskPageSources(keep?: Coverage) {
+    let bytes = 0;
+    for (const coverage of this.masks.values()) bytes += coverage.pageSource?.bytes ?? 0;
+    for (const coverage of this.masks.values()) {
+      if (coverage === keep || (keep && bytes <= maxMaskPageSourceBytes)) continue;
+      if (coverage.pageSource) {
+        bytes -= coverage.pageSource.bytes;
+        coverage.pageSource.dispose();
+        coverage.pageSource = undefined;
+      }
+    }
+  }
+
+  private loadMaskPages(mask: Mask, raster: Rect, width: number, height: number, feather: number,
+    coverage: Coverage, request: Rect) {
+    const pages = coverage.pages!;
+    const gl = this.gl;
+    const columns = Math.ceil(width / maskPageEdge);
+    const rows = Math.ceil(height / maskPageEdge);
+    const left = Math.floor(request.x / maskPageEdge);
+    const right = Math.ceil((request.x + request.width) / maskPageEdge);
+    const top = Math.floor(request.y / maskPageEdge);
+    const bottom = Math.ceil((request.y + request.height) / maskPageEdge);
+    for (let row = top; row < bottom; row++) {
+      for (let column = left; column < right; column++) {
+        const id = row * columns + column;
+        if (pages.has(id)) continue;
+        let endColumn = column + 1;
+        while (endColumn < right && !pages.has(row * columns + endColumn)) endColumn++;
+        let endRow = row + 1;
+        while (endRow < bottom) {
+          let complete = true;
+          for (let i = column; i < endColumn; i++) {
+            if (pages.has(endRow * columns + i)) { complete = false; break; }
+          }
+          if (!complete) break;
+          endRow++;
+        }
+        const x = column * maskPageEdge;
+        const y = row * maskPageEdge;
+        const w = Math.min(endColumn * maskPageEdge, width) - x;
+        const h = Math.min(endRow * maskPageEdge, height) - y;
+        if (!coverage.pageSource) {
+          coverage.pageSource = prepareMaskPages(mask, raster, width, height, feather);
+          this.releaseMaskPageSources(coverage);
+        }
+        const image = coverage.pageSource.read(x, y, w, h);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, gl.RGBA, gl.UNSIGNED_BYTE, image);
+        image.width = 1;
+        // Feather the whole missing rectangle together, sharing its input margin across page boundaries.
+        for (let y = row; y < endRow; y++) {
+          for (let x = column; x < endColumn; x++) pages.add(y * columns + x);
+        }
+      }
+    }
+    if (pages.size === columns * rows) {
+      coverage.pages = undefined;
+      coverage.pageSource?.dispose();
+      coverage.pageSource = undefined;
+    }
+  }
+
+  private bindMask(shader: WebGLProgram, mask: Mask | null, view: Rect, feather: number, work?: Rect) {
+    const gl = this.gl;
+    let uniforms = this.maskUniforms.get(shader);
+    if (!uniforms) {
+      uniforms = { enabled: gl.getUniformLocation(shader, 'useCoverage'), red: gl.getUniformLocation(shader, 'coverageRed'),
+        region: gl.getUniformLocation(shader, 'coverageRegion') };
+      this.maskUniforms.set(shader, uniforms);
+    }
     const region = mask && intersection(mask, view);
-    gl.uniform1i(gl.getUniformLocation(shader, 'useCoverage'), region ? 1 : 0);
+    gl.uniform1i(uniforms.enabled, region ? 1 : 0);
     if (!mask || !region) return;
     const sx = this.targetWidth / view.width;
     const sy = this.targetHeight / view.height;
@@ -270,30 +629,62 @@ export class CanvasRenderer {
     if (width < 1 || height < 1) return;
     const raster = { x: view.x + left / sx, y: view.y + top / sy, width: width / sx, height: height / sy };
     const key = [raster.x, raster.y, raster.width, raster.height, width, height, feather].join('/');
+    const highPrecision = Boolean(this.norm16 && hasMask16(mask));
+    gl.uniform1i(uniforms.red, highPrecision ? 1 : 0);
+    const paged = Boolean(work && this.progressive && !highPrecision);
+    // Use the original texture dimensions and sample coordinates. Only the texels needed by this pass are rasterized now.
+    const request = work && intersection(pad({ ...work, x: work.x - left, y: this.targetHeight - work.y - work.height - top }, 1, 1),
+      { x: 0, y: 0, width, height });
+    gl.uniform4f(uniforms.region, left / this.targetWidth, top / this.targetHeight, width / this.targetWidth, height / this.targetHeight);
     gl.activeTexture(gl.TEXTURE3);
+    if (work && !request) {
+      gl.bindTexture(gl.TEXTURE_2D, this.curveTexture);
+      gl.activeTexture(gl.TEXTURE0);
+      return;
+    }
     let cached = this.masks.get(mask);
     if (cached?.key !== key) {
+      cached?.pageSource?.dispose();
       const texture = cached?.texture ?? this.texture();
+      const bytes = width * height * (highPrecision ? 2 : 4);
+      if (!cached && this.drawingRegion) this.regionalTextureBytes += bytes;
       gl.bindTexture(gl.TEXTURE_2D, texture);
-      const image = rasterMask(mask, raster, width, height, feather);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
-      image.width = 1;
-      cached = { texture, key, region: raster, drawn: this.serial };
+      if (paged) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      } else {
+        this.uploadMask(mask, raster, width, height, feather, highPrecision);
+      }
+      cached = { texture, key, drawn: this.serial, bytes, pages: paged ? new Set() : undefined };
       this.masks.set(mask, cached);
     } else {
       gl.bindTexture(gl.TEXTURE_2D, cached.texture);
       cached.drawn = this.serial;
     }
-    gl.uniform4f(gl.getUniformLocation(shader, 'coverageRegion'), left / this.targetWidth, top / this.targetHeight,
-      width / this.targetWidth, height / this.targetHeight);
+    if (cached.pages) {
+      if (request) this.loadMaskPages(mask, raster, width, height, feather, cached, request);
+      else {
+        cached.pageSource?.dispose();
+        cached.pageSource = undefined;
+        this.uploadMask(mask, raster, width, height, feather, highPrecision);
+        cached.pages = undefined;
+      }
+    }
     gl.activeTexture(gl.TEXTURE0);
   }
 
-  private drawScreen(shader: WebGLProgram, from: WebGLTexture, to: WebGLFramebuffer | null) {
+  private setScissor(region?: Rect) {
+    const gl = this.gl;
+    if (region) {
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(region.x, region.y, region.width, region.height);
+    } else gl.disable(gl.SCISSOR_TEST);
+  }
+
+  private drawScreen(shader: WebGLProgram, from: WebGLTexture, to: WebGLFramebuffer | null, region?: Rect) {
     const gl = this.gl;
     gl.bindFramebuffer(gl.FRAMEBUFFER, to);
     gl.bindVertexArray(this.screenArray);
-    gl.disable(gl.SCISSOR_TEST);
+    this.setScissor(region);
     gl.disable(gl.BLEND);
     gl.useProgram(shader);
     gl.activeTexture(gl.TEXTURE0);
@@ -330,19 +721,26 @@ export class CanvasRenderer {
     }
     gl.activeTexture(gl.TEXTURE2);
     if (effect.type === 'colorLookup' && effect.cube) {
-      const cube = effect.cube;
-      const texture = this.lookups.get(cube)?.texture ?? this.lookupTexture(cube.size, cube.entries);
-      gl.bindTexture(gl.TEXTURE_3D, texture);
-      this.lookups.set(cube, { texture, revision: 0, drawn: this.serial });
+      const { cube } = effect;
+      let resource = this.lookups.get(cube);
+      if (!resource) {
+        resource = { texture: this.lookupTexture(cube.size, cube.entries), drawn: this.serial, bytes: cube.entries.byteLength };
+        if (this.drawingRegion) this.regionalTextureBytes += resource.bytes;
+        this.lookups.set(cube, resource);
+      }
+      resource.drawn = this.serial;
+      gl.bindTexture(gl.TEXTURE_3D, resource.texture);
     } else {
       gl.bindTexture(gl.TEXTURE_3D, this.emptyLookup);
     }
     gl.activeTexture(gl.TEXTURE0);
   }
 
-  private adjust(layer: AdjustmentLayer, view: Rect, from: Target, to: Target) {
+  private adjust(layer: AdjustmentLayer, { view, region }: Scene, from: Target, to: Target, opacity: number) {
     const gl = this.gl;
-    this.drawScreen(this.adjustmentProgram, from.texture, to.framebuffer);
+    this.drawScreen(this.adjustmentProgram, from.texture, to.framebuffer, region);
+    if (this.targetWide) gl.uniform3f(this.adjustmentLuma, .22897456, .69173852, .07928691);
+    else gl.uniform3f(this.adjustmentLuma, .2126, .7152, .0722);
     this.bindAdjustmentResources(layer);
     loadEffectUniforms(layer.effect, this.effectParameters);
     const location = this.adjustmentLocations;
@@ -350,10 +748,10 @@ export class CanvasRenderer {
     gl.uniform4fv(location.p, this.effectParameters);
     gl.uniform1i(location.effect, effectCodes[layer.effect.type]);
     gl.uniform1i(location.blend, blendCode(layer.blendMode));
-    gl.uniform1f(location.opacity, layer.opacity);
+    gl.uniform1f(location.opacity, opacity);
     gl.uniform1f(location.feather, layer.feather);
     gl.uniform1i(location.masked, layer.mask ? 1 : 0);
-    this.bindMask(this.adjustmentProgram, layer.mask?.edits ? layer.mask : null, view, layer.feather);
+    this.bindMask(this.adjustmentProgram, layer.mask?.edits ? layer.mask : null, view, layer.feather, region);
     if (layer.mask) {
       const { x, y, width, height } = layer.mask;
       gl.uniform4f(location.region, x, y, x + width, y + height);
@@ -361,79 +759,681 @@ export class CanvasRenderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  render(doc: PaintDocument, view: Rect, width: number, height: number) {
-    const halo = doc.layers.reduce((radius, layer) => radius +
-      (layer.kind === 'adjustment' && layer.visible && layer.opacity > 0 ? detailRadius(layer.effect) : 0), 0);
+  private takeTarget() {
+    return this.scratch.pop() ?? this.target(this.targetWidth, this.targetHeight);
+  }
+
+  private clear(target: Target, region?: Rect) {
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
+    this.setScissor(region);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+
+  private applyAdjustment(layer: AdjustmentLayer, pass: Pass, scene: Scene, multiplier: number) {
+    if (!drawn(layer) || (layer.mask && !intersection(layer.mask, scene.view))) return;
+    const spare = pass.spare ?? this.takeTarget();
+    this.adjust(layer, scene, pass.active, spare, layer.opacity * multiplier);
+    pass.spare = pass.active;
+    pass.active = spare;
+  }
+
+  private pixelsInto(layer: RasterLayer | TextLayer, pass: Pass, scene: Scene, opacity: number, blend: number) {
+    if (layer.kind === 'raster' ? !layer.surface.source && !layer.surface.edits.size : !layer.style.content) return;
+    const gl = this.gl;
+    const active = pass.active;
+    let to = active;
+    const begin = (mask: Mask | null) => {
+      if (blend) {
+        to = pass.spare ?? this.takeTarget();
+        this.copyTarget(active, to, scene.region);
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, to.framebuffer);
+      this.setScissor(scene.scissor);
+      this.beginPixels(scene, opacity, blend, mask, blend ? active.texture : null);
+    };
+    if (layer.kind === 'raster') this.drawRaster(layer, scene, begin);
+    else this.drawText(layer, scene, begin);
+    if (to !== active) {
+      pass.active = to;
+      pass.spare = active;
+    }
+  }
+
+  private copyTarget(source: Target, destination: Target, from = { x: 0, y: 0, width: this.targetWidth, height: this.targetHeight }, to = from) {
+    const gl = this.gl;
+    this.setScissor();
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, source.framebuffer);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, destination.framebuffer);
+    gl.blitFramebuffer(from.x, from.y, from.x + from.width, from.y + from.height,
+      to.x, to.y, to.x + to.width, to.y + to.height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+  }
+
+  private composite(source: Target, pass: Pass, opacity: number, blend: number, { view, region }: Scene, mask: Mask | null, replaceBackdrop: boolean) {
+    const gl = this.gl;
+    const active = pass.active;
+    const readsBackdrop = Boolean(blend) || replaceBackdrop;
+    const output = readsBackdrop ? pass.spare ?? this.takeTarget() : active;
+    this.drawScreen(this.compositeProgram, source.texture, output.framebuffer, region);
+    gl.uniform1f(this.compositeOpacity, opacity);
+    gl.uniform1i(this.compositeBlend, blend);
+    gl.uniform1i(this.compositeReplaceBackdrop, replaceBackdrop ? 1 : 0);
+    this.bindMask(this.compositeProgram, mask, view, mask?.feather ?? 0, region);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, readsBackdrop ? active.texture : this.curveTexture);
+    gl.activeTexture(gl.TEXTURE0);
+    if (!readsBackdrop) gl.enable(gl.BLEND);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (readsBackdrop) {
+      pass.active = output;
+      pass.spare = active;
+    }
+  }
+
+  private renderStack(layers: readonly Layer[], pass: Pass, scene: Scene, multiplier = 1) {
+    for (const layer of layers) {
+      if (!drawn(layer)) continue;
+      if (layer.kind === 'adjustment') this.applyAdjustment(layer, pass, scene, multiplier);
+      else this.renderLayer(layer, pass, scene, multiplier);
+    }
+  }
+
+  private sceneKey({ view, clipped, scissor }: Scene) {
+    return [view.x, view.y, view.width, view.height, clipped.x, clipped.y, clipped.width, clipped.height,
+      scissor.x, scissor.y, scissor.width, scissor.height, this.previewScale].join('/');
+  }
+
+  private renderInteractiveStack(layers: Layer[], pass: Pass, scene: Scene, activeLayer?: string | null) {
+    const location = findLayer(layers, activeLayer);
+    const root = location?.parents[0] ?? location?.layer;
+    const end = root ? layers.indexOf(root) : -1;
+    if (end < 1 || this.targetWidth * this.targetHeight * (this.targetWide ? 16 : 4) > maxBackdropBytes) {
+      this.releaseBackdrop();
+      this.clear(pass.active);
+      this.renderStack(layers, pass, scene);
+      return;
+    }
+    const key = this.sceneKey(scene);
+    const cache = this.backdrop;
+    if (cache?.key === key && cache.layers.length === end && cache.layers.every((layer, i) => layers[i] === layer)
+        && cache.surfaces.every(({ surface, generation }) => surface.generation === generation)) {
+      this.copyTarget(cache.target, pass.active);
+      this.renderStack(layers.slice(end), pass, scene);
+      return;
+    }
+    const prefix = layers.slice(0, end);
+    const lower = listLayers(prefix);
+    if (lower.length < 12) {
+      this.releaseBackdrop();
+      this.clear(pass.active);
+      this.renderStack(layers, pass, scene);
+      return;
+    }
+
+    // The prefix contains only committed layers below the active layer. Its float buffer
+    // retains the same backdrop for masks, blend modes and adjustments in the remaining stack.
+    this.clear(pass.active);
+    this.renderStack(prefix, pass, scene);
+    const target = cache?.target ?? this.target(this.targetWidth, this.targetHeight);
+    this.copyTarget(pass.active, target);
+    this.backdrop = { target, key, layers: prefix, surfaces: lower.flatMap(layer =>
+      layer.kind === 'raster' ? [{ surface: layer.surface, generation: layer.surface.generation }] : []) };
+    this.renderStack(layers.slice(end), pass, scene);
+  }
+
+  private renderLayer(layer: ClipTarget, pass: Pass, scene: Scene, multiplier: number) {
+    const opacity = layer.opacity * multiplier;
+    const blend = blendCode(layer.blendMode);
+    const hasClips = layer.clipped?.some(drawn);
+    const mask = layer.kind === 'group' ? layer.mask ?? null : null;
+    const maskedPassthrough = Boolean(mask && layer.kind === 'group' && layer.isolation === 'auto' && !hasClips);
+    if (layer.kind === 'group') {
+      if (!layer.children.length || (mask && !intersection(mask, scene.fullClip ?? scene.clipped))) return;
+      if (!mask && !hasClips && (layer.isolation === 'auto' || (opacity === 1 && !blend && !needsIsolation(layer.children)))) {
+        this.renderStack(layer.children, pass, scene, opacity);
+        return;
+      }
+    } else if (!hasClips) {
+      this.pixelsInto(layer, pass, scene, opacity, blend);
+      return;
+    }
+
+    const isolated: Pass = { active: this.takeTarget() };
+    try {
+      // A masked pass-through group uses the same backdrop its children would normally see.
+      if (maskedPassthrough) this.copyTarget(pass.active, isolated.active, scene.region);
+      else this.clear(isolated.active, scene.region);
+      if (layer.kind === 'group') this.renderStack(layer.children, isolated, scene, maskedPassthrough ? opacity : 1);
+      else this.pixelsInto(layer, isolated, scene, 1, 0);
+      for (const clip of layer.clipped ?? []) this.applyAdjustment(clip, isolated, scene, 1);
+      this.composite(isolated.active, pass, maskedPassthrough ? 1 : opacity, blend, scene, mask, maskedPassthrough);
+    } finally {
+      this.scratch.push(isolated.active);
+      if (isolated.spare) this.scratch.push(isolated.spare);
+    }
+  }
+
+  private damageTarget({ width, height }: Rect) {
+    const cached = this.damageBackup;
+    if (cached && cached.width >= width && cached.height >= height) return cached.target;
+    if (cached) {
+      this.gl.deleteFramebuffer(cached.target.framebuffer);
+      this.gl.deleteTexture(cached.target.texture);
+      this.damageBackup = undefined;
+    }
+    const w = Math.min(this.maxTextureSize, Math.ceil(width / 64) * 64);
+    const h = Math.min(this.maxTextureSize, Math.ceil(height / 64) * 64);
+    const target = this.target(w, h);
+    this.damageBackup = { target, width: w, height: h };
+    return target;
+  }
+
+  private restoreMargin(backup: Target, target: Target, work: Rect, update: Rect) {
+    const right = update.x + update.width;
+    const top = update.y + update.height;
+    const regions = [
+      { x: work.x, y: work.y, width: work.width, height: update.y - work.y },
+      { x: work.x, y: top, width: work.width, height: work.y + work.height - top },
+      { x: work.x, y: update.y, width: update.x - work.x, height: update.height },
+      { x: right, y: update.y, width: work.x + work.width - right, height: update.height },
+    ];
+    for (const region of regions) {
+      if (region.width > 0 && region.height > 0) {
+        this.copyTarget(backup, target, { ...region, x: region.x - work.x, y: region.y - work.y }, region);
+      }
+    }
+  }
+
+  private damageSince(frame: ArtworkState) {
+    let damage: Rect | undefined;
+    for (const { layer, generation } of frame.rasters) {
+      const local = layer.surface.changedAreaSince(generation);
+      if (!local) continue;
+      const filtering = layer.surface.wide ? 2 * previewStep(this.previewScale * placementScale(layer.placement)) : 2;
+      const world = bounds(corners(pad(local, filtering, filtering)).map(point => toWorld(point, layer.placement, layer.surface)));
+      damage = damage ? union(damage, world) : world;
+    }
+    return damage;
+  }
+
+  private frameBounds(): Rect {
+    return { x: 0, y: 0, width: this.targetWidth, height: this.targetHeight };
+  }
+
+  private pixelAt(view: Rect, point: Point): Point {
+    return { x: (point.x - view.x) * this.targetWidth / view.width,
+      y: this.targetHeight - (point.y - view.y) * this.targetHeight / view.height };
+  }
+
+  private damagePixels(view: Rect, damage: Rect, mx: number, my: number) {
+    const changed = pixelRect(this.pixelAt(view, damage), this.pixelAt(view, { x: damage.x + damage.width, y: damage.y + damage.height }));
+    return intersection(pad(changed, mx, my), this.frameBounds());
+  }
+
+  private replayRegion(layers: Layer[], current: Target, scene: Scene, update: Rect, work: Rect) {
+    const { view, clipped } = scene;
+    const sx = this.targetWidth / view.width;
+    const sy = this.targetHeight / view.height;
+    const world = { x: view.x + work.x / sx, y: view.y + (this.targetHeight - work.y - work.height) / sy,
+      width: work.width / sx, height: work.height / sy };
+    const localClip = intersection(clipped, world);
+    const scissor = intersection(scene.scissor, work);
+    if (!localClip || !scissor) {
+      this.clear(current, update);
+      return;
+    }
+    const pass: Pass = { active: current, spare: this.targets!.find(target => target !== current)! };
+    // Work in the original viewport's coordinates. Save the margin that the ping-pong passes will temporarily overwrite.
+    const backup = sameRect(work, update) ? undefined : this.damageTarget(work);
+    if (backup) this.copyTarget(current, backup, work, { ...work, x: 0, y: 0 });
+    this.clear(current, work);
+    this.renderStack(layers, pass, { view, clipped: localClip, fullClip: clipped, scissor, region: work });
+    if (pass.active !== current) this.copyTarget(pass.active, current, update);
+    if (backup) this.restoreMargin(backup, current, work, update);
+  }
+
+  private refreshRegion(layers: Layer[], frame: ComposedFrame, scene: Scene, damage: Rect, halo: number) {
+    const targetBounds = this.frameBounds();
+    // A local adjustment can affect pixels beyond the dab and needs another margin as input.
+    const mx = Math.ceil(halo * this.targetWidth / scene.view.width) + frame.screenReads;
+    const my = Math.ceil(halo * this.targetHeight / scene.view.height) + frame.screenReads;
+    const update = this.damagePixels(scene.view, damage, mx, my);
+    if (!update) return true;
+    const work = intersection(pad(update, mx, my), targetBounds)!;
+    if (work.width * work.height > targetBounds.width * targetBounds.height / 3) return false;
+    this.composed = undefined;
+    this.drawingRegion = true;
+    try {
+      this.replayRegion(layers, frame.target, scene, update, work);
+      this.composed = frame;
+    } finally {
+      this.drawingRegion = false;
+    }
+    return true;
+  }
+
+  private compose(layers: Layer[], scene: Scene, halo: number, activeLayer?: string | null) {
+    const interactive = activeLayer !== undefined;
+    const key = this.sceneKey(scene);
+    const frame = this.composed;
+    if (interactive && frame?.key === key && sameLayers(frame.layers, layers)) {
+      const damage = this.damageSince(frame);
+      if (!damage) return frame.target;
+      // Keep the current viewport's textures warm between patches. A full pass collects
+      // obsolete versions if copy-on-write and edits have added enough new textures.
+      if (this.regionalTextureBytes <= maxRegionalTextureBytes && this.refreshRegion(layers, frame, scene, damage, halo)) {
+        for (const raster of frame.rasters) raster.generation = raster.layer.surface.generation;
+        return frame.target;
+      }
+    }
+
+    this.composed = undefined;
+    this.regionalTextureBytes = 0;
+    this.serial++;
+    const [active, spare] = this.targets!;
+    const pass = { active, spare };
+    this.renderInteractiveStack(layers, pass, scene, activeLayer);
+    this.evictInactiveResources();
+    if (interactive) {
+      const stack = listLayers(layers);
+      this.composed = { target: pass.active, view: scene.view, key, layers: layers.slice(),
+        rasters: stack.flatMap(layer => layer.kind === 'raster' ? [{ layer, generation: layer.surface.generation }] : []),
+        screenReads: stack.filter(layer => drawn(layer) && layer.kind !== 'raster' && layer.kind !== 'text').length };
+    }
+    return pass.active;
+  }
+
+  private currentOverview(doc: PaintDocument) {
+    const existing = this.overview;
+    if (existing && sameRect(existing.documentFrame, doc.frame) && unchangedArtwork(existing, doc)) return existing;
+    this.releaseOverview();
+  }
+
+  private cacheOverview(frame: ComposedFrame, doc: PaintDocument) {
+    const existing = this.currentOverview(doc);
+    if (existing) return existing;
+    if (!contains(frame.view, doc.frame)) return;
+    const scale = Math.min(1, overviewEdge / Math.max(this.targetWidth, this.targetHeight));
+    const width = Math.max(1, Math.round(this.targetWidth * scale));
+    const height = Math.max(1, Math.round(this.targetHeight * scale));
+    const target = this.target(width, height);
+    this.copyTarget(frame.target, target, undefined, { x: 0, y: 0, width, height });
+    const overview = { target, view: frame.view, documentFrame: { ...doc.frame }, layers: frame.layers,
+      rasters: frame.rasters.map(raster => ({ ...raster })) };
+    this.overview = overview;
+    return overview;
+  }
+
+  previewCamera(doc: PaintDocument, view: Rect, width: number, height: number, proof?: ColorProof) {
+    const partial = this.progressive;
+    const frame = partial ?? this.composed;
+    const viewport = partial ? { view: partial.cameraView, documentFrame: partial.documentFrame } : this.exactViewport;
+    if (!frame || !viewport || this.documentId !== doc.id || this.targetWide !== (doc.workingSpace === P3_16)
+      || this.canvas.width !== width || this.canvas.height !== height || !sameRect(viewport.documentFrame, doc.frame)
+      || !unchangedArtwork(frame, doc)) return false;
+    if (view.width !== viewport.view.width || view.height !== viewport.view.height) {
+      // A zoom only needs the finished image. Let working targets go before allocating the next view's targets.
+      this.releaseBackdrop();
+      if (this.scratch.length) this.releaseScratch();
+    }
+    const overview = partial ? this.currentOverview(doc) : this.cacheOverview(frame, doc);
+    this.present(frame.target, textureRegion(view, frame.view), doc.frame, view, proof, true, overview);
+    this.wideReadback = undefined;
+    this.cameraPreviewActive = true;
+    return true;
+  }
+
+  private present(target: Target, region: Rect, frame: Rect, view: Rect, proof?: ColorProof, preview = false, overview?: Overview,
+    destination?: Target) {
+    const gl = this.gl;
+    this.drawScreen(this.outputProgram, target.texture, destination?.framebuffer ?? null);
+    gl.viewport(0, 0, destination ? this.targetWidth : this.canvas.width, destination ? this.targetHeight : this.canvas.height);
+    gl.uniform4f(this.outputRegion, region.x, region.y, region.width, region.height);
+    gl.uniform1i(this.outputPreview, preview ? 1 : 0);
+    gl.uniform1i(this.outputHasOverview, overview ? 1 : 0);
+    gl.activeTexture(gl.TEXTURE6);
+    gl.bindTexture(gl.TEXTURE_2D, overview?.target.texture ?? target.texture);
+    if (overview) {
+      const fallback = textureRegion(view, overview.view);
+      gl.uniform4f(this.outputOverviewRegion, fallback.x, fallback.y, fallback.width, fallback.height);
+    }
+    gl.uniform1i(this.outputConvert, !destination && this.targetWide && gl.drawingBufferColorSpace !== 'display-p3' ? 1 : 0);
+    this.bindOutputProof(proof, frame, view);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  private setPreviewScale(scale: number, settling: boolean) {
+    if (settling && this.targetWide && previewStep(scale) !== previewStep(this.previewScale)) {
+      // Release the previous zoom level before starting uploads for the new viewport.
+      for (const [source, resource] of this.textures) {
+        if ('revision' in source && source.kind === 'p3') {
+          this.gl.deleteTexture(resource.texture);
+          this.textures.delete(source);
+        }
+      }
+    }
+    this.previewScale = scale;
+  }
+
+  private viewportLayout(doc: PaintDocument, view: Rect, width: number, height: number) {
+    const halo = stackHalo(doc.layers);
     const sx = width / view.width;
     const sy = height / view.height;
     const padX = Math.min(Math.ceil(halo * sx), Math.floor((this.maxTextureSize - width) / 2));
     const padY = Math.min(Math.ceil(halo * sy), Math.floor((this.maxTextureSize - height) / 2));
     const targetWidth = width + 2 * padX;
     const targetHeight = height + 2 * padY;
-    const paddedView: Rect = {
-      x: view.x - padX / sx, y: view.y - padY / sy, width: targetWidth / sx, height: targetHeight / sy,
-    };
-    this.resize(targetWidth, targetHeight, width, height);
-    const gl = this.gl;
-    this.serial++;
-    let [active, spare] = this.targets!;
-    gl.viewport(0, 0, targetWidth, targetHeight);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, active.framebuffer);
-    gl.disable(gl.SCISSOR_TEST);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-
+    const paddedView: Rect = { x: view.x - padX / sx, y: view.y - padY / sy, width: targetWidth / sx, height: targetHeight / sy };
     const clipped = intersection(doc.frame, paddedView);
+    let scene: Scene | undefined;
     if (clipped) {
       const left = Math.round((clipped.x - paddedView.x) * sx);
       const right = Math.round((clipped.x + clipped.width - paddedView.x) * sx);
       const top = Math.round((clipped.y - paddedView.y) * sy);
       const bottom = Math.round((clipped.y + clipped.height - paddedView.y) * sy);
-      for (const layer of doc.layers) {
-        if (!layer.visible || layer.opacity === 0) continue;
-        if (layer.kind === 'adjustment' && layer.mask && !intersection(layer.mask, paddedView)) continue;
-        if (layer.kind === 'raster') {
-          if (!layer.surface.source && !layer.surface.edits.size) continue;
-          const blend = blendCode(layer.blendMode) > 0;
-          if (blend) {
-            gl.disable(gl.SCISSOR_TEST);
-            gl.bindFramebuffer(gl.READ_FRAMEBUFFER, active.framebuffer);
-            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, spare.framebuffer);
-            gl.blitFramebuffer(0, 0, targetWidth, targetHeight, 0, 0, targetWidth, targetHeight, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-          }
-          gl.bindFramebuffer(gl.FRAMEBUFFER, blend ? spare.framebuffer : active.framebuffer);
-          gl.enable(gl.SCISSOR_TEST);
-          gl.scissor(left, targetHeight - bottom, right - left, bottom - top);
-          this.drawRaster(layer, paddedView, clipped, blend ? active.texture : null);
-          if (blend) [active, spare] = [spare, active];
-        } else {
-          this.adjust(layer, paddedView, active, spare);
-          [active, spare] = [spare, active];
+      scene = { view: paddedView, clipped, scissor: { x: left, y: targetHeight - bottom, width: right - left, height: bottom - top } };
+    }
+    return { halo, sx, sy, padX, padY, targetWidth, targetHeight, scene };
+  }
+
+  private startProgressive(doc: PaintDocument, view: Rect, width: number, height: number) {
+    const previous = this.progressive ?? this.composed;
+    const previousBounds = this.progressive?.documentFrame ?? this.exactViewport?.documentFrame;
+    if (!previous || !previousBounds || !sameRect(previousBounds, doc.frame)) return;
+    const layout = this.viewportLayout(doc, view, width, height);
+    const scene = layout.scene;
+    if (!scene) return;
+    const stack = listLayers(doc.layers);
+    const visible = stack.filter(layer => drawn(layer) && (layer.kind !== 'raster' || layer.surface.source || layer.surface.edits.size));
+    if (visible.length < 12 || width * height < 4 * viewportTileEdge ** 2) return;
+
+    this.setPreviewScale(Math.min(layout.sx, layout.sy), true);
+    this.cameraPreviewActive = false;
+    this.releaseBackdrop();
+    this.serial++;
+    this.regionalTextureBytes = 0;
+    this.wideReadback = undefined;
+    this.releaseMaskPageSources();
+    this.progressive = undefined;
+    this.composed = undefined;
+    this.exactViewport = undefined;
+    let target: Target;
+    try {
+      this.resize(layout.targetWidth, layout.targetHeight, width, height, previous.target);
+      target = this.targets!.find(candidate => candidate !== previous.target)!;
+      // Fill the new target from the old picture once. Every completed tile replaces its preview, including transparent pixels.
+      this.present(previous.target, textureRegion(scene.view, previous.view), doc.frame, scene.view,
+        undefined, true, this.currentOverview(doc), target);
+    } finally {
+      if (!this.targets?.includes(previous.target)) this.deleteTarget(previous.target);
+    }
+
+    const tiles: Rect[] = [];
+    const columns = Math.ceil(Math.max(width, this.targetWidth - viewportTileEdge / 4) / viewportTileEdge);
+    const rows = Math.ceil(Math.max(height, this.targetHeight - viewportTileEdge / 4) / viewportTileEdge);
+    for (let row = 0; row < rows; row++) {
+      const y = Math.floor(row * this.targetHeight / rows);
+      const top = Math.floor((row + 1) * this.targetHeight / rows);
+      for (let column = 0; column < columns; column++) {
+        const x = Math.floor(column * this.targetWidth / columns);
+        const right = Math.floor((column + 1) * this.targetWidth / columns);
+        tiles.push({ x, y, width: right - x, height: top - y });
+      }
+    }
+    const screenReads = stack.filter(layer => drawn(layer) && layer.kind !== 'raster' && layer.kind !== 'text').length;
+    const rasters = sameLayers(previous.layers, doc.layers) ? previous.rasters.map(raster => ({ ...raster }))
+      : stack.flatMap(layer => layer.kind === 'raster' ? [{ layer, generation: layer.surface.generation }] : []);
+    const frame: ProgressiveFrame = { target, view: scene.view, cameraView: view, documentFrame: { ...doc.frame }, scene,
+      key: this.sceneKey(scene), layers: doc.layers.slice(), rasters, screenReads, padX: layout.padX, padY: layout.padY,
+      marginX: Math.ceil(layout.halo * layout.sx) + screenReads, marginY: Math.ceil(layout.halo * layout.sy) + screenReads,
+      tiles, pending: new Set(tiles) };
+    this.progressive = frame;
+    return frame;
+  }
+
+  private replayTile(frame: ProgressiveFrame, tile: Rect) {
+    const work = intersection(pad(tile, frame.marginX, frame.marginY), this.frameBounds())!;
+    this.replayRegion(frame.layers, frame.target, frame.scene, tile, work);
+  }
+
+  private closestTile(tiles: Set<Rect>, point: Point) {
+    let closest: Rect | undefined;
+    let distance = Infinity;
+    for (const tile of tiles) {
+      const dx = point.x - tile.x - tile.width / 2;
+      const dy = point.y - tile.y - tile.height / 2;
+      const value = dx * dx + dy * dy;
+      if (value < distance) {
+        distance = value;
+        closest = tile;
+      }
+    }
+    return closest;
+  }
+
+  private takeViewportRegion(frame: ProgressiveFrame, focus: Point, merge: boolean) {
+    const tile = this.closestTile(frame.pending, focus);
+    if (!tile) return;
+    frame.pending.delete(tile);
+    if (merge) {
+      for (const neighbor of frame.pending) {
+        if (neighbor.y === tile.y && neighbor.height === tile.height &&
+          (neighbor.x + neighbor.width === tile.x || tile.x + tile.width === neighbor.x)) {
+          frame.pending.delete(neighbor);
+          return union(tile, neighbor);
         }
       }
     }
-    this.drawScreen(this.outputProgram, active.texture, null);
-    gl.viewport(0, 0, width, height);
-    gl.uniform4f(this.outputRegion, padX / targetWidth, padY / targetHeight, width / targetWidth, height / targetHeight);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    return tile;
+  }
 
-    for (const [source, cached] of this.textures) {
-      if (cached.drawn !== this.serial) {
-        gl.deleteTexture(cached.texture);
-        this.textures.delete(source);
+  // null asks the caller to use the regular compositor, true queues another animation frame.
+  renderProgressive(doc: PaintDocument, view: Rect, width: number, height: number, proof?: ColorProof, priority?: Point): boolean | null {
+    if (this.documentId !== doc.id || this.targetWide !== (doc.workingSpace === P3_16)) return null;
+    const sameSize = width === this.canvas.width && height === this.canvas.height;
+    if (!this.progressive && sameSize && this.exactViewport && sameRect(view, this.exactViewport.view)) return null;
+    let frame = this.progressive;
+    const starting = !frame || !sameSize || !sameRect(view, frame.cameraView) || !sameRect(doc.frame, frame.documentFrame)
+      || !sameLayers(frame.layers, doc.layers);
+    if (starting) frame = this.startProgressive(doc, view, width, height);
+    if (!frame) return null;
+    this.cameraPreviewActive = false;
+    const gl = this.gl;
+    gl.viewport(0, 0, this.targetWidth, this.targetHeight);
+    const start = performance.now();
+    const damage = this.damageSince(frame);
+    const update = damage && this.damagePixels(frame.view, damage, frame.marginX, frame.marginY);
+    let painted = false;
+    try {
+      if (update) {
+        // A live stroke can update part of a completed tile or paint ahead of a waiting tile.
+        if (update.width * update.height <= viewportTileEdge ** 2) {
+          this.replayTile(frame, update);
+          painted = true;
+        } else {
+          for (const tile of frame.tiles) if (intersection(tile, update)) frame.pending.add(tile);
+        }
+      }
+      if (damage) for (const raster of frame.rasters) raster.generation = raster.layer.surface.generation;
+
+      const focus = priority ? this.pixelAt(frame.view, priority) : { x: this.targetWidth / 2, y: this.targetHeight / 2 };
+      for (let i = 0; i < 3 && (!painted || (!starting && performance.now() - start < viewportSliceMs)); i++) {
+        const tile = this.takeViewportRegion(frame, focus, !starting && !update);
+        if (!tile) break;
+        this.replayTile(frame, tile);
+        painted = true;
+      }
+      this.present(frame.target, { x: frame.padX / this.targetWidth, y: frame.padY / this.targetHeight,
+        width: width / this.targetWidth, height: height / this.targetHeight }, doc.frame, view, proof);
+    } catch (error) {
+      this.releaseMaskPageSources();
+      this.progressive = undefined;
+      throw error;
+    }
+    if (frame.pending.size) return true;
+
+    this.progressive = undefined;
+    this.composed = frame;
+    this.exactViewport = { view, documentFrame: frame.documentFrame };
+    this.wideReadback = this.targetWide ? { target: frame.target, x: frame.padX, y: frame.padY, width, height } : undefined;
+    this.releaseMaskPageSources();
+    this.evictInactiveResources();
+    return false;
+  }
+
+  render(doc: PaintDocument, view: Rect, width: number, height: number, proof?: ColorProof, wideDisplay = false, activeLayer?: string | null) {
+    const settling = this.cameraPreviewActive;
+    this.cameraPreviewActive = false;
+    if (this.progressive) this.releaseMaskPageSources();
+    this.progressive = undefined;
+    if (this.documentId !== doc.id) {
+      this.releaseBackdrop();
+      this.releaseOverview();
+      this.resetComposition();
+      this.releaseCachedResources();
+      this.documentId = doc.id;
+    }
+    const wide = doc.workingSpace === P3_16;
+    if (wide && !this.supportsWide) throw new Error('此图形设备无法精确合成 Display P3 16 位工程。');
+    if (wide !== this.targetWide) {
+      this.releaseOverview();
+      this.releaseTargets();
+      this.targetWide = wide;
+    }
+    this.currentOverview(doc);
+    const gl = this.gl;
+    const display = wide && wideDisplay ? 'display-p3' : 'srgb';
+    if ('drawingBufferColorSpace' in gl && gl.drawingBufferColorSpace !== display) gl.drawingBufferColorSpace = display;
+    const { halo, sx, sy, padX, padY, targetWidth, targetHeight, scene } = this.viewportLayout(doc, view, width, height);
+    this.setPreviewScale(wideDisplay ? Math.min(sx, sy) : Infinity, settling);
+    this.resize(targetWidth, targetHeight, width, height);
+    let composed: Target;
+    gl.viewport(0, 0, targetWidth, targetHeight);
+    if (scene) {
+      composed = this.compose(doc.layers, scene, halo, activeLayer);
+    } else {
+      this.releaseBackdrop();
+      this.resetComposition();
+      this.serial++;
+      composed = this.targets![0];
+      this.clear(composed);
+      this.evictInactiveResources();
+    }
+    this.present(composed, { x: padX / targetWidth, y: padY / targetHeight, width: width / targetWidth, height: height / targetHeight },
+      doc.frame, view, proof);
+    this.exactViewport = this.composed ? { view, documentFrame: { ...doc.frame } } : undefined;
+    this.wideReadback = wide ? { target: composed, x: padX, y: padY, width, height } : undefined;
+  }
+
+  async readP3Into(image: Uint16Array, destinationWidth: number, atX: number, atY: number, yieldWork?: () => Promise<void>) {
+    const sample = this.wideReadback;
+    if (!sample) throw new Error('需要先合成 Display P3 16 位缓冲区。');
+    const { target, x, y, width, height } = sample;
+    const gl = this.gl;
+    const length = width * height * 4;
+    if (!this.readbackPixels || this.readbackPixels.length < length) this.readbackPixels = new Float32Array(length);
+    const rgba = this.readbackPixels;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
+    if (yieldWork) {
+      const buffer = this.readbackBuffer ??= required(gl.createBuffer());
+      const bytes = length * Float32Array.BYTES_PER_ELEMENT;
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
+      if (bytes > this.readbackBufferBytes) {
+        gl.bufferData(gl.PIXEL_PACK_BUFFER, bytes, gl.STREAM_READ);
+        this.readbackBufferBytes = bytes;
+      }
+      gl.readPixels(x, y, width, height, gl.RGBA, gl.FLOAT, 0);
+      const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (!fence) throw new Error('无法排程 Display P3 16 位导出像素读取。');
+      gl.flush();
+      try {
+        // Submit to the GPU now and let the input and viewport run while it completes.
+        let status: number;
+        do {
+          await yieldWork();
+          status = gl.clientWaitSync(fence, 0, 0);
+        } while (status === gl.TIMEOUT_EXPIRED);
+        if (status === gl.WAIT_FAILED) throw new Error('无法读取 Display P3 16 位导出像素。');
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
+        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, rgba, 0, length);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      } finally {
+        gl.deleteSync(fence);
+      }
+    } else {
+      gl.readPixels(x, y, width, height, gl.RGBA, gl.FLOAT, rgba);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+    if (gl.getError() !== gl.NO_ERROR || gl.isContextLost()) throw new Error('无法读取 Display P3 16 位导出像素。');
+    for (let row = 0; row < height; row++) {
+      const source = (height - 1 - row) * width * 4;
+      const destination = ((atY + row) * destinationWidth + atX) * 4;
+      for (let channel = 0; channel < width * 4; channel++) {
+        image[destination + channel] = Math.round(Math.min(1, Math.max(0, rgba[source + channel])) * U16_MAX);
       }
     }
-    for (const [cube, cached] of this.lookups) {
-      if (cached.drawn !== this.serial) {
-        gl.deleteTexture(cached.texture);
-        this.lookups.delete(cube);
-      }
+  }
+
+  private bindOutputProof(proof: ColorProof | undefined, frame: Rect, view: Rect) {
+    const gl = this.gl;
+    gl.uniform1f(this.outputProofEdge, proof?.edge ?? 0);
+    gl.activeTexture(gl.TEXTURE5);
+    if (proof && this.proofTexture?.proof !== proof) {
+      if (this.proofTexture) gl.deleteTexture(this.proofTexture.texture);
+      const texture = required(gl.createTexture());
+      gl.bindTexture(gl.TEXTURE_3D, texture);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      const rgb = proof.rgb;
+      const internal = rgb instanceof Uint16Array ? required(this.norm16).RGB16_EXT : gl.RGB8;
+      const type = rgb instanceof Uint16Array ? gl.UNSIGNED_SHORT : gl.UNSIGNED_BYTE;
+      gl.texImage3D(gl.TEXTURE_3D, 0, internal, proof.edge, proof.edge, proof.edge, 0, gl.RGB, type, rgb);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      this.proofTexture = { proof, texture };
     }
-    for (const [mask, cached] of this.masks) {
-      if (cached.drawn !== this.serial) {
-        gl.deleteTexture(cached.texture);
-        this.masks.delete(mask);
+    gl.bindTexture(gl.TEXTURE_3D, proof && this.proofTexture ? this.proofTexture.texture : this.emptyLookup);
+    if (proof) {
+      const left = (frame.x - view.x) / view.width;
+      const top = 1 - (frame.y - view.y) / view.height;
+      gl.uniform4f(this.outputProofBounds, left, top - frame.height / view.height, left + frame.width / view.width, top);
+    }
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  private evictInactiveResources() {
+    const inactive: { resource: CachedResource; release: () => void }[] = [];
+    let bytes = 0;
+    const collect = <K>(cache: Map<K, CachedResource>) => {
+      for (const [key, resource] of cache) {
+        if (resource.drawn === this.serial) continue;
+        if (resource.bytes > this.inactiveTextureBudget || this.serial - resource.drawn > 90) {
+          this.gl.deleteTexture(resource.texture);
+          cache.delete(key);
+        } else {
+          bytes += resource.bytes;
+          inactive.push({ resource, release: () => { this.gl.deleteTexture(resource.texture); cache.delete(key); } });
+        }
       }
+    };
+    collect(this.textures);
+    collect(this.lookups);
+    collect(this.masks);
+    if (bytes <= this.inactiveTextureBudget) return;
+    // Keep recently compared layers and masks warm within the viewport's spare budget.
+    inactive.sort((a, b) => a.resource.drawn - b.resource.drawn);
+    for (const { resource, release } of inactive) {
+      release();
+      bytes -= resource.bytes;
+      if (bytes <= this.inactiveTextureBudget) break;
     }
   }
 
@@ -443,23 +1443,48 @@ export class CanvasRenderer {
     return pixel;
   }
 
-  dispose() {
+  sampleP3(x: number, y: number): RGB16 | undefined {
+    const sample = this.wideReadback;
+    if (!sample || x < 0 || y < 0 || x >= sample.width || y >= sample.height) return;
     const gl = this.gl;
-    this.releaseTargets();
+    const pixel = new Float32Array(4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sample.target.framebuffer);
+    gl.readPixels(sample.x + x, sample.y + sample.height - 1 - y, 1, 1, gl.RGBA, gl.FLOAT, pixel);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (pixel[3] <= 0) return;
+    const channel = (index: number) => Math.round(clamp(pixel[index] / pixel[3], 0, 1) * U16_MAX);
+    return [channel(0), channel(1), channel(2)];
+  }
+
+  private releaseCachedResources() {
+    const gl = this.gl;
+    if (this.proofTexture) gl.deleteTexture(this.proofTexture.texture);
+    this.proofTexture = undefined;
     for (const { texture } of this.textures.values()) gl.deleteTexture(texture);
     this.textures.clear();
-    gl.deleteTexture(this.curveTexture);
-    gl.deleteTexture(this.emptyLookup);
     for (const { texture } of this.lookups.values()) gl.deleteTexture(texture);
     this.lookups.clear();
     for (const { texture } of this.masks.values()) gl.deleteTexture(texture);
     this.masks.clear();
+  }
+
+  dispose() {
+    const gl = this.gl;
+    if (this.readbackBuffer) gl.deleteBuffer(this.readbackBuffer);
+    this.readbackPixels = undefined;
+    this.uploadPixels = undefined;
+    this.releaseOverview();
+    this.releaseTargets();
+    this.releaseCachedResources();
+    gl.deleteTexture(this.curveTexture);
+    gl.deleteTexture(this.emptyLookup);
     gl.deleteBuffer(this.geometry);
     gl.deleteVertexArray(this.rasterArray);
     gl.deleteVertexArray(this.screenArray);
     gl.deleteProgram(this.rasterProgram);
     gl.deleteProgram(this.adjustmentProgram);
     gl.deleteProgram(this.outputProgram);
+    gl.deleteProgram(this.compositeProgram);
   }
 }
 
@@ -467,7 +1492,7 @@ export function exportImage(doc: PaintDocument, type: 'image/png' | 'image/jpeg'
   return renderFile(doc, doc.frame, type, null);
 }
 
-export async function exportSelection(doc: PaintDocument, selection: Mask) {
+export function selectionRegion(doc: PaintDocument, selection: Mask) {
   const mask = clipMask(selection, doc.frame);
   if (!mask) throw new Error('选区与画布不相交。');
   const local = { x: mask.x - doc.frame.x, y: mask.y - doc.frame.y };
@@ -475,18 +1500,107 @@ export async function exportSelection(doc: PaintDocument, selection: Mask) {
     pixelRect(local, { x: local.x + mask.width, y: local.y + mask.height }));
   if (!area) throw new Error('选区没有可导出的像素。');
   const frame = { ...area, x: doc.frame.x + area.x, y: doc.frame.y + area.y };
+  return { frame, mask };
+}
+
+export async function exportSelection(doc: PaintDocument, selection: Mask) {
+  const { frame, mask } = selectionRegion(doc, selection);
   return { frame, blob: await renderFile(doc, frame, 'image/png', mask) };
 }
 
-async function renderFile(doc: PaintDocument, frame: Rect, type: 'image/png' | 'image/jpeg', mask: Mask | null) {
+export function exportRegion(doc: PaintDocument, frame: Rect, renderer: CanvasRenderer) {
+  return renderOutput(doc, frame, null, renderer, false, encodeCanvas);
+}
+
+export function exportPixels(doc: PaintDocument, frame: Rect, renderer: CanvasRenderer) {
+  return renderOutput(doc, frame, null, renderer, false, output => context2D(output).getImageData(0, 0, frame.width, frame.height));
+}
+
+export function exportWorkQueue(painting?: () => boolean) {
+  const queue = new MessageChannel();
+  return {
+    async next() {
+      if (painting?.() && document.visibilityState === 'visible') {
+        await new Promise<void>(resolve => {
+          const frame = requestAnimationFrame(finish);
+          function finish() {
+            cancelAnimationFrame(frame);
+            document.removeEventListener('visibilitychange', finish);
+            resolve();
+          }
+          document.addEventListener('visibilitychange', finish);
+        });
+      }
+      // Yield without depending on background-throttled timers.
+      await new Promise<void>(resolve => {
+        queue.port1.onmessage = () => resolve();
+        queue.port2.postMessage(null);
+      });
+    },
+    close() {
+      queue.port1.close();
+      queue.port2.close();
+    },
+  };
+}
+
+export async function exportP3Pixels(doc: PaintDocument, frame: Rect = doc.frame, mask?: Mask, shared?: CanvasRenderer,
+  painting?: () => boolean) {
+  if (doc.workingSpace !== P3_16) throw new Error('此工程不是 Display P3 16 位。');
+  const { x, y, width, height } = frame;
+  const result = new Uint16Array(width * height * 4);
+  const renderer = shared ?? new CanvasRenderer(makeCanvas(1, 1));
+  const chunk = Math.min(painting ? 512 : 1024, renderer.maxTextureSize);
+  const queue = exportWorkQueue(painting);
+  try {
+    for (let row = 0; row < height; row += chunk) {
+      for (let col = 0; col < width; col += chunk) {
+        const tile = { x: x + col, y: y + row, width: Math.min(chunk, width - col), height: Math.min(chunk, height - row) };
+        renderer.render(doc, tile, tile.width, tile.height);
+        await renderer.readP3Into(result, width, col, row, painting ? queue.next : undefined);
+        if (mask) {
+          const alpha = rasterMask16(mask, tile, tile.width, tile.height);
+          for (let j = 0; j < tile.height; j++) {
+            for (let i = 0; i < tile.width; i++) {
+              const value = alpha[j * tile.width + i];
+              if (value === U16_MAX) continue;
+              const from = ((row + j) * width + col + i) * 4;
+              for (let ch = 0; ch < 4; ch++) result[from + ch] = Math.round(result[from + ch] * value / U16_MAX);
+            }
+          }
+        }
+        if (!painting && (col + chunk < width || row + chunk < height)) {
+          await queue.next();
+        }
+      }
+    }
+    return result;
+  } finally {
+    queue.close();
+    if (!shared) renderer.dispose();
+  }
+}
+
+export async function exportThumbnail(doc: PaintDocument, renderer: CanvasRenderer) {
+  const { canvas } = renderSample(renderer, doc, doc.frame, 256);
+  try { return await encodeCanvas(canvas); }
+  finally { canvas.width = 1; }
+}
+
+function renderFile(doc: PaintDocument, frame: Rect, type: 'image/png' | 'image/jpeg', mask: Mask | null) {
+  return renderOutput(doc, frame, mask, undefined, type === 'image/jpeg', output => encodeCanvas(output, type, 0.92));
+}
+
+async function renderOutput<T>(doc: PaintDocument, frame: Rect, mask: Mask | null, shared: CanvasRenderer | undefined,
+  whiteBackground: boolean, read: (output: HTMLCanvasElement) => T | Promise<T>) {
   const { x, y, width, height } = frame;
   const output = makeCanvas(width, height);
   const ctx = context2D(output);
-  const renderer = new CanvasRenderer(makeCanvas(1, 1));
+  const renderer = shared ?? new CanvasRenderer(makeCanvas(1, 1));
   const maskedTile = mask ? makeCanvas(1, 1) : null;
   const chunk = Math.min(2048, renderer.maxTextureSize);
   try {
-    if (type === 'image/jpeg') {
+    if (whiteBackground) {
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, width, height);
     }
@@ -511,9 +1625,9 @@ async function renderFile(doc: PaintDocument, frame: Rect, type: 'image/png' | '
         await new Promise(resolve => setTimeout(resolve, 0));
       }
     }
-    return await encodeCanvas(output, type, 0.92);
+    return await read(output);
   } finally {
-    renderer.dispose();
+    if (!shared) renderer.dispose();
     output.width = 1;
     if (maskedTile) maskedTile.width = 1;
     output.height = 1;

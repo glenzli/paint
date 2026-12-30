@@ -11,9 +11,9 @@ const frame = (node: HTMLCanvasElement) => ({
   height: Math.max(1, node.clientHeight - 2 * inset),
 });
 
-export function CurveEditor({ points, color, label, disabled, change, commit, cancel }: {
+export function CurveEditor({ points, color, label, disabled, monotonic = false, change, commit, cancel }: {
   points: Point[]; color: string; label: string; disabled: boolean; change: (points: Point[]) => void;
-  commit: () => void; cancel: () => void;
+  monotonic?: boolean; commit?: () => void; cancel?: () => void;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const gesture = useRef<{ index: number; pointer: number } | null>(null);
@@ -29,10 +29,12 @@ export function CurveEditor({ points, color, label, disabled, change, commit, ca
   function setPoint(requested: number, point: Point) {
     const current = state.current.points;
     const index = Math.min(requested, current.length - 1);
+    if (monotonic && (index === 0 || index === current.length - 1)) return;
     const low = index === 0 ? 0 : current[index - 1].x + gap;
     const high = index === current.length - 1 ? 1 : current[index + 1].x - gap;
     const x = index === 0 ? 0 : index === current.length - 1 ? 1 : clamp(point.x, Math.min(low, high), Math.max(low, high));
-    update(current.map((value, i) => i === index ? { x, y: clamp(point.y, 0, 1) } : value), index);
+    const y = monotonic ? clamp(point.y, current[index - 1].y, current[index + 1].y) : clamp(point.y, 0, 1);
+    update(current.map((value, i) => i === index ? { x, y } : value), index);
   }
 
   function removePoint() {
@@ -41,7 +43,7 @@ export function CurveEditor({ points, color, label, disabled, change, commit, ca
     const selected = Math.min(active, next.length - 1);
     setActive(selected);
     update(next, selected);
-    commit();
+    commit?.();
   }
 
   function draw() {
@@ -115,7 +117,10 @@ export function CurveEditor({ points, color, label, disabled, change, commit, ca
     };
   }
 
-  const selected = points[Math.min(active, points.length - 1)];
+  const selectedIndex = Math.min(active, points.length - 1);
+  const selected = points[selectedIndex];
+  const endpoint = selectedIndex === 0 || selectedIndex === points.length - 1;
+  const units = monotonic ? 100 : 255;
   return <div className="curve-control">
     <canvas ref={canvas} aria-label={label + '曲线图'} tabIndex={disabled ? -1 : 0} onPointerDown={event => {
       if (disabled || event.button !== 0) return;
@@ -125,7 +130,8 @@ export function CurveEditor({ points, color, label, disabled, change, commit, ca
         if (points.length >= curvePointLimit || point.x < gap || point.x > 1 - gap) return;
         index = points.findIndex(item => point.x < item.x);
         if (point.x - points[index - 1].x < gap || points[index].x - point.x < gap) return;
-        update([...points.slice(0, index), point, ...points.slice(index)], index);
+        const y = monotonic ? clamp(point.y, points[index - 1].y, points[index].y) : point.y;
+        update([...points.slice(0, index), { ...point, y }, ...points.slice(index)], index);
       }
       setActive(index);
       gesture.current = { index, pointer: event.pointerId };
@@ -136,34 +142,34 @@ export function CurveEditor({ points, color, label, disabled, change, commit, ca
     }} onPointerUp={event => {
       if (gesture.current?.pointer === event.pointerId) {
         gesture.current = null;
-        commit();
+        commit?.();
       }
-    }} onPointerCancel={() => { gesture.current = null; cancel(); }}
+    }} onPointerCancel={() => { gesture.current = null; cancel?.(); }}
     onLostPointerCapture={() => {
-      if (gesture.current) { gesture.current = null; commit(); }
+      if (gesture.current) { gesture.current = null; commit?.(); }
     }} onKeyDown={event => {
       if (disabled) return;
-      const units = event.shiftKey ? 8 : 1;
+      const step = (event.shiftKey ? 8 : 1) / units;
       if (event.key === 'Delete' || event.key === 'Backspace') {
         event.preventDefault();
         removePoint();
       } else if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) {
         event.preventDefault();
         setPoint(active, {
-          x: selected.x + (event.key === 'ArrowRight' ? units : event.key === 'ArrowLeft' ? -units : 0) / 255,
-          y: selected.y + (event.key === 'ArrowUp' ? units : event.key === 'ArrowDown' ? -units : 0) / 255,
+          x: selected.x + (event.key === 'ArrowRight' ? step : event.key === 'ArrowLeft' ? -step : 0),
+          y: selected.y + (event.key === 'ArrowUp' ? step : event.key === 'ArrowDown' ? -step : 0),
         });
-        commit();
+        commit?.();
       }
     }} />
     <div className="curve-points">
-      <label>输入<input type="number" aria-label="曲线点输入" min={0} max={255} value={Math.round(selected.x * 255)}
-        disabled={disabled || active === 0 || active === points.length - 1} onChange={event => {
-          if (Number.isFinite(event.currentTarget.valueAsNumber)) setPoint(active, { ...selected, x: event.currentTarget.valueAsNumber / 255 });
+      <label>{monotonic ? '输入 %' : '输入'}<input type="number" aria-label={monotonic ? '压感输入' : '曲线点输入'} min={0} max={units}
+        value={Math.round(selected.x * units)} disabled={disabled || endpoint} onChange={event => {
+          if (Number.isFinite(event.currentTarget.valueAsNumber)) setPoint(active, { ...selected, x: event.currentTarget.valueAsNumber / units });
         }} onBlur={commit} onKeyUp={commit} /></label>
-      <label>输出<input type="number" aria-label="曲线点输出" min={0} max={255} value={Math.round(selected.y * 255)}
-        disabled={disabled} onChange={event => {
-          if (Number.isFinite(event.currentTarget.valueAsNumber)) setPoint(active, { ...selected, y: event.currentTarget.valueAsNumber / 255 });
+      <label>{monotonic ? '输出 %' : '输出'}<input type="number" aria-label={monotonic ? '压感输出' : '曲线点输出'} min={0} max={units}
+        value={Math.round(selected.y * units)} disabled={disabled || (monotonic && endpoint)} onChange={event => {
+          if (Number.isFinite(event.currentTarget.valueAsNumber)) setPoint(active, { ...selected, y: event.currentTarget.valueAsNumber / units });
         }} onBlur={commit} onKeyUp={commit} /></label>
       <IconButton icon={Minus} label="删除曲线点" disabled={disabled || active < 1 || active >= points.length - 1} onClick={removePoint} />
     </div>

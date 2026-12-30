@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { newId, type PaintDocument } from '../editor/document';
-import { cancelRepair, localRepairStatus, prepareRepair, repairCropMatches, runRepair, selectRepairCredential } from '../editor/local-repair';
+import { newId } from '../editor/document';
+import { cancelRepair, localRepairStatus, prepareRepair, repairCropMatches, repairSource, runRepair, selectRepairCredential } from '../editor/local-repair';
 import { type Mask } from '../editor/mask';
+import { type RepairSource } from '../editor/plans';
 import { appliesTo, type Proposal } from '../editor/proposal';
 import { type EditorStore } from '../editor/store';
 
-type Receive = (proposal: Proposal, version: number, turnId?: string, matchesSource?: (doc: PaintDocument) => boolean) => void;
+type Receive = (proposal: Proposal, turnId?: string, source?: RepairSource) => void;
 type Job = { id: string; documentId: string; stopped: boolean };
 type Connection = Awaited<ReturnType<typeof localRepairStatus>>;
 
@@ -66,10 +67,13 @@ export function useLocalRepair(editor: EditorStore, documentId: string, enabled:
       if (current.stopped || !layer) return;
       const now = editor.getSnapshot();
       const binding = { documentId: snapshot.doc.id, frame: snapshot.doc.frame };
-      const matches = (doc: PaintDocument) => repairCropMatches(doc, crop);
       if (!appliesTo(binding, now.doc)) return;
-      if (now.version !== snapshot.version && !matches(now.doc)) throw new Error('修复区域已有新编辑，请基于当前画布重新生成。');
-      latest.current({ ...binding, name: '本地 AI 修复', layers: [layer] }, now.version, undefined, matches);
+      const source = repairSource(crop);
+      if (now.version !== snapshot.version && !await repairCropMatches(now.doc, source)) {
+        throw new Error('修复区域已有新编辑，请基于当前画布重新生成。');
+      }
+      if (current.stopped || !appliesTo(binding, editor.getSnapshot().doc)) return;
+      latest.current({ ...binding, name: '本地 AI 修复', layers: [layer], selection: crop.mask }, undefined, source);
       notify('本地 AI 修复待选');
     } catch (error) {
       if (!current.stopped) {

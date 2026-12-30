@@ -4,28 +4,38 @@ import {
   Brush as BrushIcon, Check, ChevronDown, Download, Eye, FilePlus2, FolderOpen, Maximize, Minus, Moon, Plus,
   Redo2, RotateCw, Save, Sun, Undo2,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type SetStateAction } from 'react';
 import { newAdjustmentEffect, numericEffect, type AdjustmentType } from '../editor/adjustments';
-import { defaultBrush } from '../editor/brush';
+import { type Brush } from '../editor/brush';
+import { BRUSH_PREFERENCE_KEY, readBrushPreferences } from '../editor/brush-library';
 import { type CodexMode } from '../editor/codex';
+import { colorAvailable, defaultPrintSetup, exportColorTiff, exportWideImage, prepareColorProof, readPrintProfile, type ColorProof, type PrintSetup } from '../editor/color';
 import { readCube } from '../editor/cube';
-import { adjustment, blankDocument, imageDocument, layerMask, newId, pixels, rotateDocument, setLayerMask } from '../editor/document';
-import { chooseFile, confirmDiscard, fileType, saveFile } from '../editor/files';
-import { intersection, type Point } from '../editor/geometry';
+import { adjustment, blankDocument, group, imageDocument, layerMask, lettering, newId, pixels, promoteP3Layers, retainDocument, rotateDocument, setLayerMask,
+  type Layer } from '../editor/document';
+import { chooseDocument, chooseFile, confirmDiscard, fileExtension, fileType, prepareFileSave, projectExtension, saveFile } from '../editor/files';
+import { intersection, pixelRect, type Point } from '../editor/geometry';
+import { appendClips, changeLayer, clipRecipient, cloneLayer, findLayer, isAdjustment, listLayers, replaceStack } from '../editor/layers';
+import { repairCropMatches } from '../editor/local-repair';
 import { clipMask, invertMask, type Mask, type MaskMode } from '../editor/mask';
-import { decodeProject, encodeProject, isProject, MAX_FILE_BYTES } from '../editor/project';
+import { adoptPlanLayers, appliedPlanLayers, previewPlan, sameFrame, type RepairSource, type SavedPlan } from '../editor/plans';
+import { MAX_PSB_BYTES } from '../editor/photoshop-wide-export';
+import { decodeProject, encodeProject, MAX_FILE_BYTES, MAX_PROJECT_BYTES } from '../editor/project';
 import { appliesTo, readProposal, type Proposal } from '../editor/proposal';
 import { ProjectRecovery, readRecovery } from '../editor/recovery';
-import { loadSource } from '../editor/raster';
-import { analyzeLevels, exportImage, exportSelection } from '../editor/renderer';
+import { loadP3Source, loadSource } from '../editor/raster';
+import { analyzeLevels, exportImage, exportP3Pixels, exportSelection, selectionRegion } from '../editor/renderer';
 import { retouchLayer, type RetouchMode } from '../editor/retouch';
 import { EditorStore } from '../editor/store';
+import { defaultTextStyle } from '../editor/text';
+import { is16BitPng, P3_16, workingHex } from '../editor/wide-color';
 import { CanvasStage, type ZoomRequest } from './CanvasStage';
 import { CodexDock } from './CodexDock';
+import { ColorPanel } from './ColorPanel';
 import { Action, IconButton } from './Controls';
-import { brushPreset, Inspector, type Preset } from './Inspector';
+import { Inspector } from './Inspector';
 import { LocalRepairPanel } from './LocalRepairPanel';
-import { ProposalPanel, type ProposalReview } from './ProposalReview';
+import { ProposalPanel } from './ProposalReview';
 import { SubjectSelectionPanel } from './SubjectSelectionPanel';
 import { hasBrushSize, isRetouch, isSelectionTool, textInput, tools, type Tool } from './tools';
 import { useCodex } from './useCodex';
@@ -34,7 +44,7 @@ import { useSubjectSelection } from './useSubjectSelection';
 
 const native = isTauri();
 const demoURL = import.meta.env.BASE_URL + 'kingfisher.png';
-const brushPreference = 'paint-brush';
+const emptyPlans: SavedPlan[] = [];
 
 interface MaskEditing {
   layerId: string;
@@ -44,20 +54,7 @@ interface MaskEditing {
   overlay: boolean;
 }
 
-function storedBrush(): { brush: typeof defaultBrush; preset: Preset } {
-  try {
-    const saved = JSON.parse(localStorage.getItem(brushPreference) ?? 'null');
-    const brush = saved?.brush;
-    if (/^#[0-9a-f]{6}$/i.test(brush?.color) && Number.isFinite(brush.size) && brush.size >= 1 && brush.size <= 256
-      && Number.isFinite(brush.hardness) && brush.hardness >= 0 && brush.hardness <= 1
-      && Number.isFinite(brush.opacity) && brush.opacity >= .01 && brush.opacity <= 1 && typeof brush.pressure === 'boolean') {
-      return { brush, preset: saved.preset === 'soft' || saved.preset === 'pencil' ? saved.preset : 'round' };
-    }
-  } catch { /* Use the default preset when browser storage is unavailable. */ }
-  return { brush: defaultBrush, preset: 'round' };
-}
-
-function displayName(file: File) {
+function displayName(file: { name: string }) {
   return (file.name.replace(/\.[^.]+$/, '').trim() || '未命名').slice(0, 200);
 }
 
@@ -65,7 +62,8 @@ function imageFile(file: File) {
   return file.type ? file : new File([file], file.name, { type: fileType(file.name) });
 }
 
-function NewDocument({ close, create }: { close: () => void; create: (name: string, width: number, height: number) => void }) {
+function NewDocument({ close, create, wideAvailable }: { close: () => void; wideAvailable: boolean;
+  create: (name: string, width: number, height: number, workingSpace?: typeof P3_16) => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [error, setError] = useState('');
   useEffect(() => dialog.current?.showModal(), []);
@@ -73,7 +71,8 @@ function NewDocument({ close, create }: { close: () => void; create: (name: stri
     event.preventDefault();
     const data = new FormData(event.currentTarget);
     try {
-      create(String(data.get('name')).trim() || '未命名', Number(data.get('width')), Number(data.get('height')));
+      create(String(data.get('name')).trim() || '未命名', Number(data.get('width')), Number(data.get('height')),
+        data.get('working') === P3_16 ? P3_16 : undefined);
       close();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -87,6 +86,9 @@ function NewDocument({ close, create }: { close: () => void; create: (name: stri
         <label>宽度（px）<input type="number" name="width" min="1" max="8192" defaultValue="1600" required /></label>
         <label>高度（px）<input type="number" name="height" min="1" max="8192" defaultValue="1200" required /></label>
       </div>
+      {wideAvailable && <label>色彩工作空间<select name="working" aria-label="色彩工作空间">
+        <option value="srgb">sRGB · 8 位</option><option value={P3_16}>Display P3 · 16 位</option>
+      </select></label>}
       {error && <p role="alert" className="error-text">{error}</p>}
       <div className="dialog-actions"><Action onClick={close}>取消</Action><button className="button primary" type="submit">创建</button></div>
     </form>
@@ -99,11 +101,17 @@ export function App() {
   const recoveryStatus = useSyncExternalStore(recovery.subscribe, recovery.getStatus);
   const snapshot = useSyncExternalStore(editor.subscribe, editor.getSnapshot);
   const { doc } = snapshot;
-  const layer = doc.layers.find(item => item.id === snapshot.selectedId);
-  const [initialBrush] = useState(storedBrush);
+  const location = findLayer(doc.layers, snapshot.selectedId);
+  const layer = location?.layer;
+  const allLayers = useMemo(() => listLayers(doc.layers), [doc.layers]);
+  const parentLocked = location?.parents.some(item => item.locked) ?? false;
+  const parentHidden = location?.parents.some(item => !item.visible) ?? false;
   const [tool, setTool] = useState<Tool>('brush');
-  const [brush, setBrush] = useState(initialBrush.brush);
-  const [preset, setPreset] = useState<Preset>(initialBrush.preset);
+  const [brushPreferences, setBrushPreferences] = useState(readBrushPreferences);
+  const { brush } = brushPreferences;
+  function setBrush(next: SetStateAction<Brush>) {
+    setBrushPreferences(previous => ({ ...previous, brush: typeof next === 'function' ? next(previous.brush) : next }));
+  }
   const [selection, setSelection] = useState<Mask | null>(null);
   const [selectionMode, setSelectionMode] = useState<MaskMode>('replace');
   const [maskEditing, setMaskEditing] = useState<MaskEditing | null>(null);
@@ -113,22 +121,30 @@ export function App() {
   const [message, setMessage] = useState('');
   const [starting, setStarting] = useState(native);
   const [busy, setBusy] = useState(false);
+  const [transfer, setTransfer] = useState('');
   const [gesture, setGesture] = useState(false);
   const [newDialog, setNewDialog] = useState(false);
   const [tab, setTab] = useState<'edit' | 'collaboration'>(native ? 'collaboration' : 'edit');
-  const [reviews, setReviews] = useState<ProposalReview[]>([]);
-  const [activeReview, setActiveReview] = useState<string>();
+  const [activeReview, setActiveReview] = useState<string | null>(null);
+  const [desktopColor, setDesktopColor] = useState(false);
+  const [showPrintProof, setShowPrintProof] = useState(false);
+  const proofCache = useRef(new WeakMap<PrintSetup, { srgb?: ColorProof; p3?: ColorProof }>());
   const [theme, setTheme] = useState<'light' | 'dark'>(() => localStorage.getItem('paint-theme') === 'dark' ? 'dark' : 'light');
   const exportMenu = useRef<HTMLDetailsElement>(null);
   const task = useRef(false);
+  const transferring = useRef(false);
   const gestureRef = useRef(false);
-  const applicable = reviews.filter(review => appliesTo(review.proposal, doc));
-  const activeMaskEdit = layer?.mask && layer.visible && !layer.locked && tool === 'mask' && tab === 'edit'
+  const plans = doc.plans ?? emptyPlans;
+  const wide = doc.workingSpace === P3_16;
+  const printSetup = doc.printSetup ?? defaultPrintSetup;
+  const printLookup = proofCache.current.get(printSetup)?.[wide ? 'p3' : 'srgb'];
+  const printProof = showPrintProof ? printLookup : undefined;
+  const activeMaskEdit = layer?.mask && layer.visible && !layer.locked && !parentHidden && !parentLocked && tool === 'mask' && tab === 'edit'
     && maskEditing?.layerId === layer.id && maskEditing.documentId === doc.id ? maskEditing : null;
   const paintedMask = activeMaskEdit && layer ? layerMask(layer) : null;
-  const pending = applicable.find(review => review.id === activeReview) ?? applicable.at(-1);
-  const display = useMemo(() => pending && pending.kept.length
-    ? { ...doc, layers: [...doc.layers, ...pending.proposal.layers.filter(layer => pending.kept.includes(layer.id))] } : doc, [doc, pending]);
+  const pending = plans.find(plan => plan.id === activeReview);
+  const applied = useMemo(() => appliedPlanLayers(doc.layers, pending), [doc.layers, pending]);
+  const display = useMemo(() => previewPlan(doc, pending), [doc, pending]);
   const codex = useCodex(doc, tab === 'collaboration', receiveProposal);
   const repair = useLocalRepair(editor, doc.id, native, tool === 'repair' || tool === 'subject', receiveProposal, setMessage);
   const subject = useSubjectSelection(editor, doc.id, tool === 'subject', Boolean(native && repair.status?.hasCredential
@@ -138,11 +154,24 @@ export function App() {
     setMessage('主体已选中，可用选区画笔添加，按住 Option 减去。');
   });
 
-  function receiveProposal(proposal: Proposal, version: number, turnId?: string, matchesSource?: (doc: typeof snapshot.doc) => boolean) {
+  function receiveProposal(proposal: Proposal, turnId?: string, repairSource?: RepairSource) {
+    if (!appliesTo(proposal, editor.getSnapshot().doc)) throw new Error('画布范围已更新，请基于当前画布重新生成。');
+    const { name, frame, layers, activeLayerId, selection } = proposal;
     const id = newId();
-    setReviews(current => [...current, { id, proposal, kept: proposal.layers.map(layer => layer.id), version, turnId, matchesSource }]);
-    setActiveReview(id);
+    editor.editPlans(current => {
+      const names = new Set(current.map(plan => plan.name));
+      let title = name;
+      for (let suffix = 2; names.has(title); suffix++) title = `${name} ${suffix}`;
+      return [...current, { id, name: title, frame, layers, selected: layers.map(layer => layer.id), adopted: [],
+        activeLayerId, selection, turnId, repairSource }];
+    });
+    if (!gestureRef.current) choosePlan(id);
   }
+
+  useEffect(() => {
+    if (!native) return;
+    void colorAvailable().then(setDesktopColor).catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -189,14 +218,14 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
-    try { localStorage.setItem(brushPreference, JSON.stringify({ brush, preset })); }
+    try { localStorage.setItem(BRUSH_PREFERENCE_KEY, JSON.stringify(brushPreferences)); }
     catch { /* The current brush remains available even without storage. */ }
-  }, [brush, preset]);
+  }, [brushPreferences]);
 
   useEffect(() => {
     if (native) {
       const unsubscribe = getCurrentWindow().onCloseRequested(async event => {
-        if (starting || task.current || gestureRef.current) { event.preventDefault(); return; }
+        if (starting || task.current || transferring.current || gestureRef.current) { event.preventDefault(); return; }
         task.current = true;
         setBusy(true);
         try {
@@ -249,11 +278,24 @@ export function App() {
       });
   }
 
+  function transferFile(status: string, command: () => Promise<void>) {
+    if (starting || task.current || transferring.current || gestureRef.current) return;
+    transferring.current = true;
+    setTransfer(status);
+    setMessage('');
+    void command().catch(error => setMessage(error instanceof Error ? error.message : String(error)))
+      .finally(() => {
+        transferring.current = false;
+        setTransfer('');
+      });
+  }
+
   async function permitReplacement() {
-    return !editor.getSnapshot().dirty || await confirmDiscard();
+    return !transferring.current && (!editor.getSnapshot().dirty || await confirmDiscard());
   }
 
   function beginNew() {
+    if (transferring.current) return;
     run(async () => {
       if (await permitReplacement()) setNewDialog(true);
     });
@@ -261,26 +303,69 @@ export function App() {
 
   function replace(document: typeof doc, saved: boolean) {
     editor.replace(document, saved);
-    setReviews([]);
+    setActiveReview(null);
+    setShowPrintProof(false);
     setSelection(null);
     setMaskEditing(null);
     setDonor(null);
     requestZoom('fit');
   }
 
-  async function openDocument(file: File) {
-    if (file.size > MAX_FILE_BYTES) throw new Error('文件超过 512 MB。');
-    const project = file.name.toLowerCase().endsWith('.paintdoc') || await isProject(file);
-    const next = project ? await decodeProject(file) : imageDocument(displayName(file), await loadSource(imageFile(file)));
-    if (!project) next.layers.push(pixels('补笔', next.frame));
+  async function openDocument(file: File, useP3 = false) {
+    const format = fileExtension(file.name);
+    const limit = format === projectExtension ? MAX_PROJECT_BYTES : format === 'psb' ? MAX_PSB_BYTES : MAX_FILE_BYTES;
+    if (file.size > limit) throw new Error('文件超过可打开的大小。');
+    if (format === 'ora' || format === 'psd' || format === 'psb') {
+      const decode = format === 'ora' ? (await import('../editor/openraster')).decodeOpenRaster
+        : (await import('../editor/photoshop')).decodePhotoshop;
+      const { doc, warnings } = await decode(file, displayName(file));
+      await recovery.replaceDocument(() => replace(doc, true));
+      setMessage('已打开 ' + file.name + (warnings.length ? ' · ' + warnings.join('、') : ''));
+      return;
+    }
+    const project = format === projectExtension;
+    const precision = !project && desktopColor && (useP3 || format === 'tiff' || format === 'tif' || await is16BitPng(file));
+    const next = project ? await decodeProject(file) : imageDocument(displayName(file), await (precision ? loadP3Source(imageFile(file)) : loadSource(imageFile(file))));
+    if (!project) next.layers.push(pixels('补笔', next.frame, undefined, precision));
     await recovery.replaceDocument(() => replace(next, project));
     setMessage('已打开 ' + file.name);
   }
 
   function open() {
+    if (transferring.current) return;
     run(async () => {
-      const file = await chooseFile('document');
-      if (file && await permitReplacement()) await openDocument(file);
+      const source = await chooseDocument();
+      if (!source) return;
+      try {
+        if (!await permitReplacement()) return;
+        if (fileExtension(source.name) === 'psb' && source.size > MAX_FILE_BYTES) {
+          const { decodeLargePhotoshop } = await import('../editor/photoshop');
+          const { doc, warnings } = await decodeLargePhotoshop(source, displayName(source));
+          await recovery.replaceDocument(() => replace(doc, true));
+          setMessage('已打开 ' + source.name + (warnings.length ? ' · ' + warnings.join('、') : ''));
+        } else await openDocument(await source.file());
+      } finally {
+        await source.close();
+      }
+    });
+  }
+
+  function openWide() {
+    if (transferring.current) return;
+    run(async () => {
+      const file = await chooseFile('image');
+      if (file && await permitReplacement()) await openDocument(file, true);
+    });
+  }
+
+  function promoteWorkingSpace() {
+    run(async () => {
+      editor.commitPreview();
+      const current = editor.getSnapshot().doc;
+      const layers = await promoteP3Layers(current.layers);
+      editor.edit('转换为 Display P3 16 位', doc => ({ ...doc, layers, workingSpace: P3_16 }));
+      setShowPrintProof(false);
+      setMessage('已转换为 Display P3 16 位。原图保留在工程中。');
     });
   }
 
@@ -289,22 +374,32 @@ export function App() {
       const file = await chooseFile('image');
       if (!file) return;
       if (file.size > MAX_FILE_BYTES) throw new Error('文件超过 512 MB。');
-      const source = await loadSource(imageFile(file));
+      const source = await (wide ? loadP3Source(imageFile(file)) : loadSource(imageFile(file)));
       editor.addLayer(pixels(displayName(file), editor.getSnapshot().doc.frame, source), '置入图片');
       setTab('edit');
     });
   }
 
   function save() {
-    run(async () => {
+    transferFile('正在保存项目…', async () => {
       editor.commitPreview();
       const current = editor.getSnapshot();
-      const name = current.doc.name + '.paintdoc';
-      const saved = await saveFile(await encodeProject(current.doc), name);
-      if (saved) {
-        editor.markSaved(current.doc.id, current.version);
-        if (recovery.available) await recovery.flush();
-        setMessage('已保存 ' + saved);
+      const snapshot = retainDocument(current.doc);
+      let destination;
+      try {
+        destination = await prepareFileSave(current.doc.name + '.' + projectExtension);
+        if (!destination) return;
+        const blob = await encodeProject(snapshot.doc);
+        snapshot.release();
+        await destination.write(blob);
+        editor.markSaved(current);
+        if (recovery.available && !editor.getSnapshot().dirty) await recovery.flush();
+        setMessage('已保存 ' + destination.name);
+      } catch (error) {
+        await destination?.cancel().catch(() => undefined);
+        throw error;
+      } finally {
+        snapshot.release();
       }
     });
   }
@@ -320,12 +415,104 @@ export function App() {
     });
   }
 
+  async function cachedProof(setup: PrintSetup) {
+    const space = wide ? 'p3' : 'srgb';
+    const entry = proofCache.current.get(setup) ?? {};
+    const current = entry[space];
+    if (current) return current;
+    const ready = await prepareColorProof(setup, wide);
+    entry[space] = ready;
+    proofCache.current.set(setup, entry);
+    return ready;
+  }
+
+  function togglePrintProof() {
+    if (printProof) {
+      setShowPrintProof(false);
+      return;
+    }
+    run(async () => {
+      await cachedProof(printSetup);
+      setShowPrintProof(true);
+    });
+  }
+
+  async function savePrintSetup(setup: PrintSetup) {
+    await cachedProof(setup);
+    editor.edit('更改印刷打样设置', current => ({ ...current, printSetup: setup }));
+  }
+
+  function choosePrintProfile() {
+    run(async () => {
+      const file = await chooseFile('icc');
+      if (!file) return;
+      const profile = await readPrintProfile(file.name, file);
+      await savePrintSetup({ ...printSetup, profile });
+    });
+  }
+
+  function exportTiff(space: 'rgb' | 'cmyk' | 'png') {
+    if (exportMenu.current) exportMenu.current.open = false;
+    run(async () => {
+      editor.commitPreview();
+      const current = editor.getSnapshot().doc;
+      const setup = current.printSetup ?? defaultPrintSetup;
+      const saved = current.workingSpace === P3_16
+        ? await exportWideImage(current.name, current.frame.width, current.frame.height, await exportP3Pixels(current),
+          space === 'rgb' ? 'tiff' : space, setup)
+        : space !== 'png' && await exportColorTiff(current.name, await exportImage(current, 'image/png'), space, setup);
+      if (saved) setMessage('已导出 ' + saved);
+    });
+  }
+
+  function exportLayered(format: 'ora' | 'psd' | 'psb') {
+    if (exportMenu.current) exportMenu.current.open = false;
+    if (format === 'ora') {
+      run(async () => {
+        editor.commitPreview();
+        const doc = editor.getSnapshot().doc;
+        const { encodeOpenRaster } = await import('../editor/openraster');
+        const saved = await saveFile(await encodeOpenRaster(doc), doc.name + '.ora');
+        if (saved) setMessage('已导出 ' + saved);
+      });
+      return;
+    }
+    transferFile('正在导出 ' + format.toUpperCase() + '…', async () => {
+      editor.commitPreview();
+      const snapshot = retainDocument(editor.getSnapshot().doc);
+      let destination;
+      try {
+        destination = await prepareFileSave(snapshot.doc.name + '.' + format);
+        if (!destination) return;
+        const { encodePhotoshop, photoshopExportWarnings } = await import('../editor/photoshop');
+        const encoding = encodePhotoshop(snapshot.doc, format, () => gestureRef.current, destination.staged);
+        snapshot.release();
+        const blob = await encoding;
+        if (blob) await destination.write(blob);
+        const warnings = photoshopExportWarnings(snapshot.doc);
+        setMessage('已导出 ' + destination.name + (warnings.length ? ' · ' + warnings.join('、') : ''));
+      } catch (error) {
+        await destination?.cancel().catch(() => undefined);
+        throw error;
+      } finally {
+        snapshot.release();
+      }
+    });
+  }
+
   function exportSelectedArea() {
     if (!selection) return;
     if (exportMenu.current) exportMenu.current.open = false;
     run(async () => {
       editor.commitPreview();
       const current = editor.getSnapshot().doc;
+      if (current.workingSpace === P3_16) {
+        const { frame, mask } = selectionRegion(current, selection);
+        const samples = await exportP3Pixels(current, frame, mask);
+        const saved = await exportWideImage(current.name + ' - 选区', frame.width, frame.height, samples, 'png', defaultPrintSetup);
+        if (saved) setMessage('已导出 ' + saved);
+        return;
+      }
       const result = await exportSelection(current, selection);
       const saved = await saveFile(result.blob, current.name + ' - 选区.png');
       if (saved) setMessage('已导出 ' + saved);
@@ -336,8 +523,25 @@ export function App() {
     if (!selection) return;
     run(async () => {
       editor.commitPreview();
-      const result = await exportSelection(editor.getSnapshot().doc, selection);
-      const layer = pixels('选区副本', result.frame, await loadSource(result.blob));
+      const doc = editor.getSnapshot().doc;
+      let layer;
+      if (doc.workingSpace === P3_16) {
+        const { frame, mask } = selectionRegion(doc, selection);
+        const samples = await exportP3Pixels(doc, frame, mask);
+        layer = pixels('选区副本', frame, undefined, true);
+        for (const key of layer.surface.keys(layer.surface.bounds)) {
+          const tile = layer.surface.editableTile(key);
+          if (tile.kind !== 'p3') throw new Error('无法分配 16 位选区区块。');
+          const { x, y, width, height } = tile.rect;
+          for (let row = 0; row < height; row++) {
+            const start = ((y + row) * frame.width + x) * 4;
+            tile.pixels.set(samples.subarray(start, start + width * 4), row * width * 4);
+          }
+        }
+      } else {
+        const result = await exportSelection(doc, selection);
+        layer = pixels('选区副本', result.frame, await loadSource(result.blob));
+      }
       editor.edit('复制选区到新层', current => ({ ...current, layers: [...current.layers, layer] }), layer.id);
       setSelection(null);
       chooseTool('move');
@@ -345,14 +549,85 @@ export function App() {
   }
 
   function addRaster() {
-    const count = doc.layers.filter(item => item.kind === 'raster').length;
-    editor.addLayer(pixels('图层 ' + (count + 1), doc.frame), '新建像素图层');
-    setTab('edit');
+    const count = allLayers.filter(item => item.kind === 'raster').length;
+    editStack(() => editor.addLayer(pixels('图层 ' + (count + 1), doc.frame, undefined, wide), '新建像素图层'));
   }
 
   function addAdjustment(type: AdjustmentType) {
-    editor.addLayer(adjustment(newAdjustmentEffect(type), selection), '新建调整图层');
-    setTab('edit');
+    editStack(() => editor.addLayer(adjustment(newAdjustmentEffect(type), selection), '新建调整图层'));
+  }
+
+  function editStack(edit: () => void) {
+    try {
+      edit();
+      setTab('edit');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  function addText(at: Point) {
+    const origin = { x: Math.round(at.x), y: Math.round(at.y) };
+    const color = wide ? workingHex(brush.color, false) : brush.color;
+    editStack(() => editor.addLayer(lettering(origin, { ...defaultTextStyle, color }), '新建文字图层'));
+    setTool('text');
+  }
+
+  function addGroup(wrap = false) {
+    if (parentLocked) return;
+    const name = '图层组 ' + (allLayers.filter(item => item.kind === 'group').length + 1);
+    if (wrap && location && !location.clipped) {
+      const wrapped = group(name, [location.layer]);
+      const stack = [...location.stack];
+      stack[location.index] = wrapped;
+      editStack(() => editor.edit('将图层编组', current => ({ ...current, layers: replaceStack(current.layers, location, stack) }), wrapped.id));
+    } else {
+      editStack(() => editor.addLayer(group(name), '新建图层组'));
+    }
+  }
+
+  function clipLayer(type: AdjustmentType) {
+    if (!layer || layer.kind === 'adjustment' || parentLocked) return;
+    const clip = adjustment(newAdjustmentEffect(type), selection);
+    editStack(() => editor.edit('新建剪贴调整', current => ({
+      ...current, layers: appendClips(current.layers, layer.id, [clip]),
+    }), clip.id));
+  }
+
+  function toggleClipping() {
+    if (!location || location.layer.kind !== 'adjustment' || layer?.locked || parentLocked) return;
+    const adjustmentLayer = location.layer;
+    if (location.clipped) {
+      const owner = findLayer(doc.layers, location.parents.at(-1)?.id);
+      if (!owner || owner.layer.kind === 'adjustment') return;
+      const stack = [...owner.stack];
+      stack.splice(owner.index, 1, { ...owner.layer, clipped: owner.layer.clipped?.filter(item => item.id !== adjustmentLayer.id) }, adjustmentLayer);
+      editStack(() => editor.edit('解除剪贴', current => ({ ...current, layers: replaceStack(current.layers, owner, stack) })));
+      return;
+    }
+    const target = location.stack[location.index - 1];
+    if (!target || target.kind === 'adjustment') return;
+    const stack = [...location.stack];
+    stack.splice(location.index - 1, 2, appendClips([target], target.id, [adjustmentLayer])[0]);
+    editStack(() => editor.edit('剪贴到下方图层', current => ({ ...current, layers: replaceStack(current.layers, location, stack) })));
+  }
+
+  function transferLayer(groupId: string | null) {
+    if (!location || location.clipped || location.layer.locked || parentLocked) return;
+    const parent = location.parents.at(-1);
+    const siblings = location.stack.filter(item => item.id !== location.layer.id);
+    if (groupId) {
+      const target = siblings.find(item => item.id === groupId && item.kind === 'group');
+      if (target?.kind !== 'group' || target.locked) return;
+      const stack = changeLayer(siblings, target.id, () => ({ ...target, children: [...target.children, location.layer] }));
+      editStack(() => editor.edit('移入图层组', current => ({ ...current, layers: replaceStack(current.layers, location, stack) })));
+    } else if (parent?.kind === 'group') {
+      const owner = findLayer(doc.layers, parent.id);
+      if (!owner) return;
+      const stack = [...owner.stack];
+      stack.splice(owner.index, 1, { ...parent, children: siblings }, location.layer);
+      editStack(() => editor.edit('移出图层组', current => ({ ...current, layers: replaceStack(current.layers, owner, stack) })));
+    }
   }
 
   function importLookup() {
@@ -370,12 +645,14 @@ export function App() {
     run(async () => {
       editor.commitPreview();
       const current = editor.getSnapshot();
-      const index = current.doc.layers.findIndex(item => item.id === current.selectedId);
-      const selected = current.doc.layers[index];
+      const active = findLayer(current.doc.layers, current.selectedId);
+      const selected = active?.layer;
       const mask = (selected?.kind === 'adjustment' ? selected.mask : null) ?? selection;
       const region = mask ? intersection(mask, current.doc.frame) : current.doc.frame;
-      const count = selected?.kind === 'adjustment' ? index : index < 0 ? current.doc.layers.length : index + 1;
-      const levels = region ? analyzeLevels({ ...current.doc, layers: current.doc.layers.slice(0, count) }, region, mask) : null;
+      const owner = active?.clipped ? active.parents.at(-1) : undefined;
+      const layers: Layer[] = owner ? [{ ...owner, visible: true, opacity: 1, blendMode: undefined, clipped: owner.clipped?.slice(0, active?.index) }]
+        : active ? active.stack.slice(0, active.index + (selected?.kind === 'adjustment' ? 0 : 1)) : current.doc.layers;
+      const levels = region ? analyzeLevels({ ...current.doc, layers }, region, mask) : null;
       if (!levels) { setMessage('当前区域的色阶范围不足，无法自动调整。'); return; }
       if (selected?.kind === 'adjustment' && !selected.locked) {
         editor.editLayer(selected.id, '自动色阶', item => {
@@ -392,30 +669,37 @@ export function App() {
   }
 
   function moveLayer(direction: number) {
-    editor.edit(direction > 0 ? '上移图层' : '下移图层', current => {
-      const index = current.layers.findIndex(item => item.id === layer?.id);
+    if (!location || parentLocked) return;
+    editStack(() => editor.edit(direction > 0 ? '上移图层' : '下移图层', current => {
+      const { index, stack } = location;
       const next = index + direction;
-      if (index < 0 || next < 0 || next >= current.layers.length) return current;
-      const layers = [...current.layers];
-      [layers[index], layers[next]] = [layers[next], layers[index]];
-      return { ...current, layers };
-    });
+      if (next < 0 || next >= stack.length) return current;
+      const updated = [...stack];
+      [updated[index], updated[next]] = [updated[next], updated[index]];
+      return { ...current, layers: replaceStack(current.layers, location, updated) };
+    }));
   }
 
   function duplicate() {
-    if (!layer) return;
-    const copy = { ...layer, id: newId(), name: layer.name.slice(0, 200) + ' 副本', locked: false };
-    editor.addLayer(copy.kind === 'raster' ? { ...copy, surface: copy.surface.duplicate() } : copy, '复制图层');
+    if (!layer || !location || parentLocked) return;
+    editStack(() => {
+      const copy = { ...cloneLayer(layer), name: layer.name.slice(0, 200) + ' 副本', locked: false };
+      const stack = [...location.stack];
+      stack.splice(location.index + 1, 0, copy);
+      editor.edit('复制图层', current => ({ ...current, layers: replaceStack(current.layers, location, stack) }), copy.id);
+    });
   }
 
   function remove() {
-    if (!layer || layer.locked) return;
-    editor.edit('删除图层', current => ({ ...current, layers: current.layers.filter(item => item.id !== layer.id) }));
+    if (!layer || !location || layer.locked || parentLocked) return;
+    const stack = location.stack.filter(item => item.id !== layer.id);
+    editStack(() => editor.edit('删除图层', current => ({ ...current, layers: replaceStack(current.layers, location, stack) }),
+      stack[Math.max(0, location.index - 1)]?.id ?? location.parents.at(-1)?.id));
   }
 
   function applyCrop() {
     if (!selection) return;
-    const frame = intersection(doc.frame, selection);
+    const frame = intersection(doc.frame, pixelRect(selection, { x: selection.x + selection.width, y: selection.y + selection.height }));
     if (!frame) return;
     editor.edit('裁切画布', current => ({ ...current, frame }));
     setSelection(null);
@@ -437,43 +721,59 @@ export function App() {
       if (file) {
         editor.commitPreview();
         const current = editor.getSnapshot();
-        receiveProposal(await readProposal(file, current.doc, selection), current.version);
+        receiveProposal(await readProposal(file, current.doc, selection, brushPreferences));
       }
     });
   }
 
   function acceptProposal() {
     if (!pending) return;
-    editor.commitPreview();
-    const current = editor.getSnapshot();
-    if (pending.matchesSource && current.version !== pending.version && !pending.matchesSource(current.doc)) {
-      setMessage('修复区域已有新编辑，请基于当前画布重新生成。');
-      setReviews(items => items.filter(item => item.id !== pending.id));
-      return;
-    }
-    const layers = pending.proposal.layers.filter(item => pending.kept.includes(item.id));
-    if (!layers.length) return;
-    const editable = layer?.kind === 'raster' && layer.visible && !layer.locked ? layer
-      : [...doc.layers, ...layers].reverse().find(item => item.kind === 'raster' && item.visible && !item.locked);
-    const preferred = layers.find(item => item.id === pending.proposal.activeLayerId);
-    editor.edit(pending.matchesSource ? '采用本地修复' : '采用协作提案', current => ({ ...current, layers: [...current.layers, ...layers] }),
-      preferred?.id ?? editable?.id ?? layers.at(-1)?.id);
-    const receipt = '已保留 ' + layers.map(item => item.name).join('、');
-    codex.markReview(pending.turnId, receipt, layers.map(item => item.id));
-    setReviews(items => items.filter(item => item.id !== pending.id));
-    setMessage(receipt);
+    run(async () => {
+      editor.commitPreview();
+      const checked = editor.getSnapshot();
+      if (pending.repairSource && !await repairCropMatches(checked.doc, pending.repairSource)) {
+        throw new Error('修复区域已有新编辑，请基于当前画布重新生成。');
+      }
+      const current = editor.getSnapshot();
+      const plan = current.doc.plans?.find(item => item.id === pending.id);
+      if (!plan || current.doc.id !== checked.doc.id || current.version !== checked.version) return;
+      const result = adoptPlanLayers(current.doc, plan);
+      if (!result) return;
+      const { layers, target, primary } = result;
+      let adopted = result.doc;
+      if (current.doc.workingSpace === P3_16) {
+        for (const normalized of await promoteP3Layers(layers)) {
+          adopted = { ...adopted, layers: changeLayer(adopted.layers, normalized.id, () => normalized) };
+        }
+      }
+      const brushLayer = layers.find(item => item.kind === 'raster' && item.visible && !item.locked);
+      const selected = brushLayer?.id ?? (layer?.kind === 'raster' && !parentLocked && !parentHidden && layer.visible && !layer.locked ? layer.id : undefined);
+      editor.edit(plan.repairSource ? '采纳本地修复' : '采纳协作方案', () => adopted,
+        target ? layers.at(-1)?.id : primary ?? selected ?? layers.at(-1)?.id);
+      const receipt = '已采纳 ' + layers.map(item => item.name).join('、') + (target ? ' · 剪贴到 ' + target.name : '');
+      const saved = result.doc.plans?.find(item => item.id === plan.id);
+      codex.markReview(plan.turnId, receipt, [...appliedPlanLayers(result.doc.layers, saved).values()]);
+      setActiveReview(null);
+      setMessage(receipt);
+    });
   }
 
   function discardProposal() {
     if (!pending) return;
-    codex.markReview(pending.turnId, '已取消预览');
-    setReviews(items => items.filter(item => item.id !== pending.id));
+    codex.markReview(pending.turnId, '已删除方案', [...applied.values()]);
+    editor.editPlans(items => items.filter(item => item.id !== pending.id));
+    choosePlan(null);
+  }
+
+  function choosePlan(id: string | null) {
+    setActiveReview(id);
+    setMessage('');
   }
 
   function toggleLayer(id: string) {
-    setReviews(items => items.map(current => current.id === pending?.id ? {
+    editor.editPlans(items => items.map(current => current.id === pending?.id ? {
       ...current,
-      kept: current.kept.includes(id) ? current.kept.filter(item => item !== id) : [...current.kept, id],
+      selected: current.selected.includes(id) ? current.selected.filter(item => item !== id) : [...current.selected, id],
     } : current));
   }
 
@@ -483,11 +783,11 @@ export function App() {
     setMessage('');
     if (next === 'mask' || next === 'repair') setSelectionMode('add');
     else if (next === 'select' || next === 'lasso' || next === 'crop') setSelectionMode('replace');
-    if (next === 'transform' || next === 'repair' || next === 'subject' || isRetouch(next)) setTab('edit');
+    if (next === 'transform' || next === 'text' || next === 'repair' || next === 'subject' || isRetouch(next)) setTab('edit');
   }
 
   function beginMaskEditing() {
-    if (!layer || layer.locked || !layer.visible) return;
+    if (!layer || layer.locked || !layer.visible || parentHidden || parentLocked) return;
     if (!layer.mask) {
       editor.editLayer(layer.id, '添加图层蒙版', current => current.kind === 'raster'
         ? { ...current, mask: current.surface.bounds } : setLayerMask(current, doc.frame));
@@ -533,16 +833,8 @@ export function App() {
   function submitMessage(message: string, mode: CodexMode) {
     if (task.current || gesture) return;
     editor.commitPreview();
-    void codex.send(message, editor.getSnapshot(), selection, brush, mode);
+    void codex.send(message, editor.getSnapshot(), selection, brushPreferences, mode);
   }
-
-  useEffect(() => {
-    const expired = reviews.filter(review => !appliesTo(review.proposal, doc));
-    if (expired.length) {
-      for (const review of expired) codex.markReview(review.turnId, '画布范围已更新，预览已结束');
-      setReviews(items => items.filter(item => !expired.includes(item)));
-    }
-  }, [doc.id, doc.frame, reviews]);
 
   useEffect(() => {
     if (selection) {
@@ -577,6 +869,9 @@ export function App() {
         } else if (key === 't') {
           event.preventDefault();
           chooseTool('transform');
+        } else if (key === 'g') {
+          event.preventDefault();
+          if (location && !location.clipped) addGroup(true);
         } else if (key === 'a') {
           event.preventDefault();
           setTool('select');
@@ -595,7 +890,7 @@ export function App() {
         else if (subject.working) subject.stop();
         else if (activeMaskEdit) finishMaskEditing();
         else if (tool === 'transform') chooseTool('move');
-        else if (pending) discardProposal();
+        else if (pending) choosePlan(null);
         else setSelection(null);
       } else if (key === 'enter' && tool === 'crop') {
         applyCrop();
@@ -612,12 +907,24 @@ export function App() {
   });
 
   const disabled = starting || busy || gesture;
+  const fileDisabled = disabled || Boolean(transfer);
   const activeTool = tools.find(item => item.id === tool)!;
   const selectOptions = !activeMaskEdit && (isSelectionTool(tool) || tool === 'repair');
-  const proposalPanel = pending && <ProposalPanel active={pending} reviews={applicable} version={snapshot.version} busy={disabled}
-    choose={setActiveReview} toggle={toggleLayer} accept={() => {
-      try { acceptProposal(); } catch (error) { setMessage(error instanceof Error ? error.message : String(error)); }
-    }} discard={discardProposal} />;
+  const selectionOperation = !selection && selectionMode === 'intersect' ? 'replace' : selectionMode;
+  const clipCandidate = pending?.layers.every(isAdjustment) ? clipRecipient(doc.layers, layer?.id) : null;
+  const pinnedClip = pending?.clipTargetId ? clipRecipient(doc.layers, pending.clipTargetId) : null;
+  const targetOffer = pinnedClip ?? clipCandidate;
+  const clipOption = pending && (pending.clipTargetId || targetOffer) ? {
+    name: pinnedClip?.name ?? (pending.clipTargetId ? '原目标' : targetOffer!.name),
+    checked: Boolean(pending.clipTargetId),
+    change: () => editor.editPlans(previous => previous.map(item => item.id === pending.id
+      ? { ...item, clipTargetId: item.clipTargetId ? undefined : targetOffer?.id } : item)),
+  } : undefined;
+  const proposalPanel = plans.length > 0 && <ProposalPanel active={pending} plans={plans} applied={applied}
+    fits={Boolean(pending && sameFrame(pending.frame, doc.frame))} busy={disabled}
+    clip={clipOption} unavailableTarget={Boolean(pending?.clipTargetId && !pinnedClip)}
+    choose={choosePlan} toggle={toggleLayer} accept={acceptProposal} discard={discardProposal}
+    loadSelection={pending?.selection && (() => setSelection(pending.selection!))} />;
 
   return <div className={'app-shell' + (native ? ' native' : '')}>
     <header className="titlebar" data-tauri-drag-region>
@@ -629,20 +936,31 @@ export function App() {
         <IconButton icon={Undo2} label={snapshot.undoLabel ? '撤销 ' + snapshot.undoLabel : '撤销'} onClick={() => editor.undo()} disabled={disabled || !snapshot.undoLabel} />
         <IconButton icon={Redo2} label={snapshot.redoLabel ? '重做 ' + snapshot.redoLabel : '重做'} onClick={() => editor.redo()} disabled={disabled || !snapshot.redoLabel} />
         <span className="divider" />
-        <IconButton icon={FilePlus2} label="新建画布" disabled={disabled} onClick={beginNew} />
-        <IconButton icon={FolderOpen} label="打开图片或项目" disabled={disabled} onClick={open} />
-        <IconButton icon={Save} label="保存项目" disabled={disabled} onClick={save} />
+        <IconButton icon={FilePlus2} label="新建画布" disabled={fileDisabled} onClick={beginNew} />
+        <IconButton icon={FolderOpen} label="打开图片或项目" disabled={fileDisabled} onClick={open} />
+        <IconButton icon={Save} label="保存项目" disabled={fileDisabled} onClick={save} />
         <span className="divider" />
         <IconButton icon={theme === 'light' ? Moon : Sun} label={theme === 'light' ? '切换深色外观' : '切换浅色外观'}
           onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')} />
+        <ColorPanel color={brush.color} p3Color={brush.p3Color} setup={printSetup} proof={printLookup} showing={Boolean(printProof)} desktop={desktopColor} wide={wide}
+          disabled={starting || gesture} busy={disabled} chooseProfile={choosePrintProfile}
+          configure={setup => run(() => savePrintSetup(setup))} toggle={togglePrintProof} openWide={openWide} promote={promoteWorkingSpace} />
         <details className="export-menu" ref={exportMenu}>
-          <summary className="button primary" aria-disabled={disabled} onClick={event => { if (disabled) event.preventDefault(); }}>
+          <summary className="button primary" aria-disabled={fileDisabled} onClick={event => { if (fileDisabled) event.preventDefault(); }}>
             <Download size={15} />导出<ChevronDown size={12} />
           </summary>
           <div className="popup-menu">
-            <button disabled={disabled} onClick={() => exportFile('image/png')}>PNG 图片</button>
-            <button disabled={disabled} onClick={() => exportFile('image/jpeg')}>JPEG 图片</button>
-            {selection && <button disabled={disabled} onClick={exportSelectedArea}>选区 PNG</button>}
+            {wide && <button disabled={fileDisabled} onClick={() => exportTiff('png')}>PNG · Display P3 16 位</button>}
+            <button disabled={fileDisabled} onClick={() => exportFile('image/png')}>{wide ? 'PNG · sRGB 8 位' : 'PNG 图片'}</button>
+            <button disabled={fileDisabled} onClick={() => exportFile('image/jpeg')}>{wide ? 'JPEG · sRGB 8 位' : 'JPEG 图片'}</button>
+            {desktopColor && <>
+              <button disabled={fileDisabled} onClick={() => exportTiff('rgb')}>{wide ? 'TIFF · Display P3 16 位' : 'sRGB TIFF'}</button>
+              <button disabled={fileDisabled} onClick={() => exportTiff('cmyk')}>{wide ? 'TIFF · CMYK 16 位' : 'CMYK TIFF'}</button>
+            </>}
+            <button disabled={fileDisabled} onClick={() => exportLayered('ora')}>OpenRaster（ORA）</button>
+            <button disabled={fileDisabled} onClick={() => exportLayered('psd')}>{wide ? 'Photoshop PSD · P3 16 位' : 'Photoshop（PSD）'}</button>
+            <button disabled={fileDisabled} onClick={() => exportLayered('psb')}>{wide ? 'Photoshop PSB · P3 16 位' : 'Photoshop 大型文档（PSB）'}</button>
+            {selection && <button disabled={fileDisabled} onClick={exportSelectedArea}>选区 PNG</button>}
           </div>
         </details>
       </div>
@@ -661,7 +979,7 @@ export function App() {
             <span className="divider" />
             {hasBrushSize(tool) && <>
               {tool === 'brush' && <input type="color" aria-label="前景色" value={brush.color} disabled={disabled}
-                onChange={event => setBrush({ ...brush, color: event.currentTarget.value })} />}
+                onChange={event => setBrush({ ...brush, color: event.currentTarget.value, p3Color: undefined })} />}
               <label className="size-input">直径<input type="number" value={brush.size} min={1} max={256} disabled={disabled}
                 onChange={event => setBrush({ ...brush, size: Math.min(256, Math.max(1, event.currentTarget.valueAsNumber || 1)) })} />px</label>
             </>}
@@ -678,9 +996,10 @@ export function App() {
             </>}
             {tool === 'crop' && <Action icon={Check} primary onClick={applyCrop} disabled={disabled || !selection}>应用裁切</Action>}
             {selectOptions && <>
-              <select aria-label="选区组合方式" value={selectionMode} disabled={disabled}
+              <select aria-label="选区组合方式" value={selectionOperation} disabled={disabled}
                 onChange={event => setSelectionMode(event.currentTarget.value as MaskMode)}>
                 <option value="replace">替换选区</option><option value="add">添加选区</option><option value="subtract">减去选区</option>
+                <option value="intersect" disabled={!selection}>与选区相交</option>
               </select>
               <label className="size-input selection-feather">羽化<input type="number" aria-label="选区羽化" min={0} max={500} value={selection?.feather ?? 0}
                 disabled={!selection || disabled} onChange={event => {
@@ -696,31 +1015,35 @@ export function App() {
           </div>
           <IconButton icon={RotateCw} label="旋转画布 90°" onClick={rotate} disabled={disabled} />
         </div>
-        <CanvasStage doc={display} revision={snapshot.version} selected={layer?.kind === 'raster' ? layer : undefined} editor={editor} tool={tool} brush={brush}
-          selection={paintedMask ?? selection} setSelection={setCanvasSelection} selectionMode={activeMaskEdit?.mode ?? selectionMode}
-          fillSelection={Boolean(activeMaskEdit)} hideSelection={activeMaskEdit ? !activeMaskEdit.overlay : Boolean(pending?.matchesSource) && tool !== 'mask' && tool !== 'subject'}
+        <CanvasStage doc={display} revision={snapshot.version} proof={printProof} activeLayer={snapshot.selectedId}
+          selected={!parentLocked && !parentHidden && (layer?.kind === 'raster' || layer?.kind === 'text') ? layer : undefined}
+          editor={editor} tool={tool} brush={brush} onText={addText}
+          selection={paintedMask ?? selection} setSelection={setCanvasSelection} selectionMode={activeMaskEdit?.mode ?? selectionOperation}
+          fillSelection={Boolean(activeMaskEdit)} hideSelection={activeMaskEdit ? !activeMaskEdit.overlay : display !== doc && Boolean(pending?.repairSource) && tool !== 'mask' && tool !== 'subject'}
           donor={donor} setDonor={setDonor} onRetouch={performRetouch} onSubject={point => void subject.choose(point)} onZoom={setZoom} zoomRequest={zoomRequest} busy={starting || busy}
-          onGesture={value => { gestureRef.current = value; recovery.gesture(value); setGesture(value); }} onMessage={setMessage} onColor={color => { setBrush(previous => ({ ...previous, color })); setTool('brush'); }}
+          onGesture={value => { gestureRef.current = value; recovery.gesture(value); setGesture(value); }} onMessage={setMessage}
+          onColor={(color, p3Color) => { setBrush(previous => ({ ...previous, color, p3Color })); setTool('brush'); }}
           onDrop={file => run(async () => { if (await permitReplacement()) await openDocument(file); })} />
       </div>
-      <Inspector snapshot={snapshot} editor={editor} layer={layer} selection={selection}
-        loadMask={mask => { setSelection(mask); chooseTool('mask'); }} editLayerMask={beginMaskEditing}
-        editingMask={Boolean(activeMaskEdit)} tool={tool} brush={brush} setBrush={setBrush}
-        preset={preset} onPreset={value => { setPreset(value); setBrush(brushPreset(brush, value)); }}
+      <Inspector snapshot={snapshot} editor={editor} layer={layer} location={location} selection={selection}
+        loadMask={mask => { setSelection(clipMask(mask, doc.frame)); chooseTool('mask'); }} editLayerMask={beginMaskEditing}
+        editingMask={Boolean(activeMaskEdit)} tool={tool} brushPreferences={brushPreferences} setBrushPreferences={setBrushPreferences}
         addRaster={addRaster} addAdjustment={addAdjustment} addLocalAdjustment={type => { addAdjustment(type); setSelection(null); }}
+        addGroup={addGroup} clipLayer={clipLayer} toggleClipping={toggleClipping} transferLayer={transferLayer}
         placeImage={placeImage} autoLevels={autoLevels} importLookup={importLookup}
         duplicate={duplicate} remove={remove} moveLayer={moveLayer} busy={disabled}
         tab={tab} setTab={setTab} proposalPanel={proposalPanel} repairPanel={<LocalRepairPanel repair={repair} selection={selection} proposalPanel={proposalPanel} />}
         subjectPanel={<SubjectSelectionPanel connection={repair} subject={subject} />}
         collaboration={<CodexDock key={codex.conversationId} codex={codex} selection={selection} busy={disabled}
-          submitMessage={submitMessage} reviewId={pending?.id} proposalPanel={proposalPanel} readProposal={openProposal}
-          layers={doc.layers} selectLayer={id => editor.select(id)} />} />
+          submitMessage={submitMessage} reviewId={pending?.id} previewing={display !== doc} plans={plans} choosePlan={choosePlan}
+          proposalPanel={proposalPanel} readProposal={openProposal}
+          layers={allLayers} selectLayer={id => editor.select(id)} />} />
     </main>
     <footer className="statusbar">
       <div className="status-left">
         <span className="image-size">{doc.frame.width} × {doc.frame.height} px</span><span className="divider" />
-        <span role="status" className="status-message">{starting ? '正在打开画布…' : busy ? '正在处理…' : subject.working ? 'SAM 主体选择中…'
-          : repair.working ? '本地 AI 修复中…' : pending ? '提案预览 · ' + pending.kept.length + ' 层' : message || (snapshot.dirty ? '有未保存的更改' : '就绪')}</span>
+        <span role="status" className="status-message" title={message || undefined}>{starting ? '正在打开画布…' : busy ? '正在处理…' : subject.working ? 'SAM 主体选择中…'
+          : repair.working ? '本地 AI 修复中…' : transfer || message || (display !== doc ? '正在预览 · ' + pending?.name : snapshot.dirty ? '有未保存的更改' : '就绪')}</span>
         {recoveryStatus.state !== 'idle' && <span className={'recovery-status' + (recoveryStatus.state === 'error' ? ' error-text' : '')}
           title={recoveryStatus.state === 'error' ? recoveryStatus.message : undefined} role="status">
           {recoveryStatus.state === 'saved' ? '已自动保存' : recoveryStatus.state === 'error' ? '自动保存不可用' : '正在自动保存…'}
@@ -734,8 +1057,8 @@ export function App() {
         <button className="text-button fit-button" onClick={() => requestZoom('fit')}><Maximize size={13} />适应</button>
       </div>
     </footer>
-    {newDialog && <NewDocument close={() => setNewDialog(false)} create={(name, width, height) => {
-      const next = blankDocument(name, width, height);
+    {newDialog && <NewDocument wideAvailable={desktopColor} close={() => setNewDialog(false)} create={(name, width, height, workingSpace) => {
+      const next = blankDocument(name, width, height, workingSpace);
       run(() => recovery.replaceDocument(() => replace(next, false)));
     }} />}
   </div>;

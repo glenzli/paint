@@ -2151,6 +2151,7 @@ name = "paint"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "cc",
  "infer-runtime-client",
  "png 0.17.16",
  "serde",

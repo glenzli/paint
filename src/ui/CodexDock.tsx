@@ -3,6 +3,7 @@ import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, FileJson2, Laye
 import { desktopCodex, type CodexMode } from '../editor/codex';
 import { type Layer } from '../editor/document';
 import { type Rect } from '../editor/geometry';
+import { type SavedPlan } from '../editor/plans';
 import { Action, IconButton } from './Controls';
 import { PanelPopover } from './PanelPopover';
 import { type useCodex } from './useCodex';
@@ -13,6 +14,9 @@ interface Props {
   busy: boolean;
   submitMessage: (message: string, mode: CodexMode) => void;
   reviewId?: string;
+  previewing: boolean;
+  plans: SavedPlan[];
+  choosePlan: (id: string) => void;
   proposalPanel: ReactNode;
   readProposal: () => void;
   layers: readonly Layer[];
@@ -77,13 +81,15 @@ function CodexModelMenu({ codex }: { codex: Props['codex'] }) {
   </PanelPopover>;
 }
 
-export function CodexDock({ codex, selection, busy, submitMessage, reviewId, proposalPanel, readProposal, layers, selectLayer }: Props) {
+export function CodexDock({ codex, selection, busy, submitMessage, reviewId, previewing, plans, choosePlan,
+  proposalPanel, readProposal, layers, selectLayer }: Props) {
   const { draft, setDraft } = codex;
   const [drawingMode, setDrawingMode] = useState<CodexMode>('chat');
   const fromSketch = drawingMode === 'sketch';
   const sendLabel = fromSketch ? '生成草图候选' : '发送给 Codex';
   const history = useRef<HTMLDivElement>(null);
   const layerNames = new Map(layers.map(layer => [layer.id, layer.name]));
+  const turnPlans = new Map(plans.map(plan => [plan.turnId, plan]));
   const canSend = !busy && !codex.phase && codex.connection === 'ready' && Boolean(codex.model && draft.trim());
   useEffect(() => {
     const panel = history.current;
@@ -112,7 +118,7 @@ export function CodexDock({ codex, selection, busy, submitMessage, reviewId, pro
           ? <p className="codex-empty" role="status">正在连接本机 Codex…</p>
           : codex.connection === 'unavailable' ? <div className="codex-empty codex-retry">
             <p role="status">{codex.connectionError}</p><Action icon={RefreshCw} onClick={() => void codex.connect()}>重新连接</Action>
-          </div> : codex.turns.length === 0 && !reviewId
+          </div> : codex.turns.length === 0 && !plans.length
             ? <p className="codex-empty">圈选画面，然后告诉 Codex 要补哪几笔，或哪里需要调色。</p> : null}
       {codex.turns.map(turn => <article key={turn.id} className="codex-turn">
         <div className="codex-user">
@@ -122,6 +128,8 @@ export function CodexDock({ codex, selection, busy, submitMessage, reviewId, pro
         {turn.reply && <p className="codex-reply">{turn.reply}</p>}
         {turn.error && <p className="codex-error" role="status">{turn.error}</p>}
         {turn.review && <small className="codex-review-state">{turn.review}</small>}
+        {turnPlans.has(turn.id) && <button type="button" className="codex-layer-link" disabled={busy}
+          onClick={() => choosePlan(turnPlans.get(turn.id)!.id)}><Layers3 size={13} />查看方案 · {turnPlans.get(turn.id)!.name}</button>}
         {turn.acceptedLayers?.map(id => layerNames.has(id) && <button key={id} type="button" className="codex-layer-link"
           disabled={busy} onClick={() => selectLayer(id)}><Layers3 size={13} />选择图层 · {layerNames.get(id)}</button>)}
       </article>)}
@@ -129,10 +137,10 @@ export function CodexDock({ codex, selection, busy, submitMessage, reviewId, pro
     </div>
     {desktopCodex && <form className="codex-composer" onSubmit={submit}>
       <div className="inline-actions">
-        <div className="codex-scope" title={fromSketch ? '将草图发送给 Codex 作为生成参考' : '发送时附带当前画布和选区裁图'}>
+        <div className="codex-scope" title={fromSketch ? '将草图发送给 Codex 作为生成参考' : '发送时附带已采纳的画布和选区裁图'}>
           {selection ? <SquareDashed size={14} /> : <Scan size={14} />}
-          {selection ? (fromSketch ? '选区草图' : '画布 + 选区') + ' · ' + Math.round(selection.width) + ' × ' + Math.round(selection.height) + ' px'
-            : fromSketch ? '整幅草图' : '当前画布'}
+          {selection ? (fromSketch ? '选区草图' : previewing ? '已采纳画布 + 选区' : '画布 + 选区') + ' · ' + Math.round(selection.width) + ' × ' + Math.round(selection.height) + ' px'
+            : fromSketch ? '整幅草图' : previewing ? '已采纳画布' : '当前画布'}
         </div>
         <button className={'button' + (fromSketch ? ' primary' : '')} type="button" aria-pressed={fromSketch}
           disabled={busy || Boolean(codex.phase)} onClick={() => setDrawingMode(fromSketch ? 'chat' : 'sketch')}>

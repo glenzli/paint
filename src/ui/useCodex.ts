@@ -1,23 +1,24 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { type Brush } from '../editor/brush';
+import { type BrushPreferences } from '../editor/brush-library';
 import { askCodex, codexModels, codexProgress, codexSnapshot, desktopCodex, forgetCodex, generateSketch, stopCodex,
   type CodexMode, type CodexModel, type CodexTurn } from '../editor/codex';
 import { persistCodexHistory, restoreCodexHistory } from '../editor/codex-history';
 import { newId, type PaintDocument } from '../editor/document';
 import { clipMask, type Mask } from '../editor/mask';
+import { acceptedPlanSummary } from '../editor/plans';
 import { appliesTo, buildProposal, buildSketchProposal, type Proposal } from '../editor/proposal';
 import { type EditorSnapshot } from '../editor/store';
 
 type Connection = 'idle' | 'checking' | 'ready' | 'unavailable';
 interface Active { id: string; conversation: string; sent: boolean; stopped: boolean }
 interface Transcript { documentId: string; turns: CodexTurn[] }
-type ReceiveProposal = (proposal: Proposal, version: number, turnId: string) => void;
+type ReceiveProposal = (proposal: Proposal, turnId: string) => void;
 type ModelChoice = { model: string; effort?: string };
 const modelPreference = 'paint-codex-model';
 const emptyTurns: CodexTurn[] = [];
 
 function loadTranscript(doc: PaintDocument): Transcript {
-  return { documentId: doc.id, turns: desktopCodex ? restoreCodexHistory(doc.projectId) : [] };
+  return { documentId: doc.id, turns: desktopCodex ? restoreCodexHistory(doc) : [] };
 }
 
 function storedChoice(): ModelChoice | null {
@@ -136,7 +137,7 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
     if (desktopCodex) void forgetCodex(conversation.current).catch(() => undefined);
   }, []);
 
-  async function send(text: string, snapshot: EditorSnapshot, selection: Mask | null, brush: Brush, mode: CodexMode) {
+  async function send(text: string, snapshot: EditorSnapshot, selection: Mask | null, brushes: BrushPreferences, mode: CodexMode) {
     const message = text.trim();
     if (!desktopCodex || connection !== 'ready' || !message || !model || active.current ||
         snapshot.doc.id !== documentId.current) return;
@@ -154,8 +155,8 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
     const update = (patch: Partial<CodexTurn>) => changeTurns(previous => previous.map(turn => turn.id === current.id ? { ...turn, ...patch } : turn));
 
     try {
-      const previousReview = history.filter(turn => turn.review).at(-1)?.review ?? null;
-      const captured = await codexSnapshot(snapshot.doc, scope, brush, previousReview);
+      const previousReview = acceptedPlanSummary(snapshot.doc) ?? history.filter(turn => turn.review).at(-1)?.review ?? null;
+      const captured = await codexSnapshot(snapshot.doc, scope, brushes, previousReview);
       if (active.current !== current) return;
       if (current.stopped) { update({ error: '已停止。' }); return; }
       current.sent = true;
@@ -171,7 +172,7 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
           update({ error: '画布范围已经更新，请基于当前草图重新生成。' });
           return;
         }
-        latest.current.receive(proposal, snapshot.version, current.id);
+        latest.current.receive(proposal, current.id);
         update({ reply: '已生成一张草图候选。', review: '提案待选' });
         return;
       }
@@ -188,8 +189,8 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
           if (!appliesTo(layout, latest.current.doc)) {
             update({ error: '画布范围已经更新。请基于当前画布再发一条消息。' });
           } else {
-            const proposal = buildProposal(response.proposal, snapshot.doc, scope);
-            latest.current.receive(proposal, snapshot.version, current.id);
+            const proposal = buildProposal(response.proposal, snapshot.doc, scope, brushes);
+            latest.current.receive(proposal, current.id);
             update({ review: '提案待选' });
           }
         } catch (error) {

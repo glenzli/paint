@@ -34,7 +34,9 @@ fn validate_png(encoded: &str) -> Result<Vec<u8>, String> {
         .decode(encoded)
         .map_err(|_| "Codex 生成的图片编码无效。")?;
     let valid_dimensions = png_dimensions(&bytes).is_some_and(|(width, height)| {
-        (1..=8192).contains(&width) && (1..=8192).contains(&height) && width * height <= 48_000_000
+        (1..=8192).contains(&width)
+            && (1..=8192).contains(&height)
+            && (width * height) as usize <= crate::MAX_IMAGE_PIXELS
     });
     if !valid_dimensions || bytes.len() > MAX_RESULT_BYTES {
         return Err("Codex 未返回 Paint 支持尺寸的 PNG。".into());

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
-import { BrushStroke, type Brush } from '../editor/brush';
-import { type PaintDocument, type RasterLayer } from '../editor/document';
+import { BrushMaskCache, BrushStroke, type Brush } from '../editor/brush';
+import { type ColorProof } from '../editor/color';
+import { type PaintDocument, type RasterLayer, type TextLayer } from '../editor/document';
 import { clamp, corners, intersection, maxLayerScale, minLayerScale, pixelRect, placementAngle, placementScale, toLocal, toWorld,
   type Placement, type Point, type Rect, withLayerAngle } from '../editor/geometry';
 import { clipMask, combineMask, MAX_MASK_POINTS, rasterMask, type Mask, type MaskMode } from '../editor/mask';
@@ -8,19 +9,36 @@ import { context2D } from '../editor/raster';
 import { CanvasRenderer } from '../editor/renderer';
 import { type RetouchMode } from '../editor/retouch';
 import { type EditorStore } from '../editor/store';
+import { P3_16, type RGB16 } from '../editor/wide-color';
 import { hasBrushSize, isRetouch, textInput, type Tool } from './tools';
 
 type TransformDrag = { kind: 'transform'; pointer: number; layer: RasterLayer; start: Point; handle: 'rotate' | number };
+type Pan = { kind: 'pan'; pointer: number; start: Point; pan: Point };
 type Gesture =
   | { kind: 'brush'; pointer: number; stroke: BrushStroke }
-  | { kind: 'move'; pointer: number; start: Point; layer: RasterLayer }
+  | { kind: 'move'; pointer: number; start: Point; layer: RasterLayer | TextLayer }
   | TransformDrag
-  | { kind: 'pan'; pointer: number; start: Point; pan: Point }
+  | Pan
   | { kind: 'rect'; pointer: number; start: Point; mode: MaskMode }
   | { kind: 'path'; pointer: number; points: Point[]; tool: 'lasso' | 'mask' | 'repair'; mode: MaskMode }
   | { kind: 'retouch'; pointer: number; points: Point[]; tool: RetouchMode; donor: Point };
 
 const cornerNames = ['top-left', 'top-right', 'bottom-left', 'bottom-right'];
+const cameraIdleMs = 100;
+
+interface Camera { scale: number | null; pan: Point }
+const fitCamera: Camera = { scale: null, pan: { x: 0, y: 0 } };
+
+function viewport(camera: Camera, size: { width: number; height: number }, frame: Rect) {
+  const scale = camera.scale ?? clamp(Math.min((size.width - 82) / frame.width, (size.height - 72) / frame.height), .015, 2);
+  const view = {
+    x: frame.x + frame.width / 2 - (size.width / 2 + camera.pan.x) / scale,
+    y: frame.y + frame.height / 2 - (size.height / 2 + camera.pan.y) / scale,
+    width: size.width / scale,
+    height: size.height / scale,
+  };
+  return { scale, view };
+}
 
 function dragPlacement(drag: TransformDrag, point: Point, snap: boolean): Placement {
   const { layer, handle, start } = drag;
@@ -52,7 +70,9 @@ export interface ZoomRequest { id: number; kind: 'fit' | 'actual' | 'in' | 'out'
 interface Props {
   doc: PaintDocument;
   revision: number;
-  selected: RasterLayer | undefined;
+  proof?: ColorProof;
+  activeLayer: string | null;
+  selected: RasterLayer | TextLayer | undefined;
   editor: EditorStore;
   tool: Tool;
   brush: Brush;
@@ -65,59 +85,76 @@ interface Props {
   setDonor: (point: Point) => void;
   onRetouch: (tool: RetouchMode, points: readonly Point[], donor: Point) => void;
   onSubject: (point: Point) => void;
+  onText: (point: Point) => void;
   onZoom: (percent: number) => void;
   zoomRequest: ZoomRequest;
   busy: boolean;
   onGesture: (active: boolean) => void;
-  onColor: (color: string) => void;
+  onColor: (color: string, p3Color?: RGB16) => void;
   onMessage: (message: string) => void;
   onDrop: (file: File) => void;
 }
 
-export function CanvasStage({ doc, revision, selected, editor, tool, brush, selection, setSelection, onZoom, zoomRequest,
-  selectionMode, hideSelection, fillSelection, donor, setDonor, onRetouch, onSubject, busy, onGesture, onColor, onMessage, onDrop }: Props) {
+export function CanvasStage({ doc, revision, proof, activeLayer, selected, editor, tool, brush, selection, setSelection, onZoom, zoomRequest,
+  selectionMode, hideSelection, fillSelection, donor, setDonor, onRetouch, onSubject, onText, busy, onGesture, onColor, onMessage, onDrop }: Props) {
   const stage = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const overlay = useRef<HTMLCanvasElement>(null);
   const cursor = useRef<HTMLDivElement>(null);
-  const overlayMask = useRef<{ mask: Mask; key: string; image: HTMLCanvasElement } | null>(null);
+  const overlayMask = useRef<{ mask: Mask; key: string; image: HTMLCanvasElement; view: Rect } | null>(null);
   const overlayFrame = useRef(0);
   const renderer = useRef<CanvasRenderer | null>(null);
   const gesture = useRef<Gesture | null>(null);
+  const brushMasks = useRef<BrushMaskCache | null>(null);
   const queued = useRef(0);
   const lastRequest = useRef(-1);
   const space = useRef(false);
+  const cameraRef = useRef<Camera>(fitCamera);
+  const cameraMoving = useRef(false);
+  const overlayNeedsExact = useRef(false);
+  const cameraTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const strokePriority = useRef<Point | undefined>(undefined);
   const [grabKey, setGrabKey] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [rectPreview, setRectPreview] = useState<Rect | null>(null);
   const [size, setSize] = useState({ width: 1, height: 1 });
-  const [camera, setCamera] = useState<{ scale: number | null; pan: Point }>({ scale: null, pan: { x: 0, y: 0 } });
-  const scale = camera.scale ?? clamp(Math.min((size.width - 82) / doc.frame.width, (size.height - 72) / doc.frame.height), .015, 2);
-  const view = {
-    x: doc.frame.x + doc.frame.width / 2 - (size.width / 2 + camera.pan.x) / scale,
-    y: doc.frame.y + doc.frame.height / 2 - (size.height / 2 + camera.pan.y) / scale,
-    width: size.width / scale,
-    height: size.height / scale,
-  };
-  const scene = useRef({ doc, view, size, onMessage, selection, hideSelection, fillSelection, brush });
-  scene.current = { doc, view, size, onMessage, selection, hideSelection, fillSelection, brush };
+  const [camera, setCamera] = useState<Camera>(fitCamera);
+  const { scale, view } = viewport(camera, size, doc.frame);
+  const scene = useRef({ doc, size, proof, activeLayer, onMessage, selection, hideSelection, fillSelection, brush });
+  scene.current = { doc, size, proof, activeLayer, onMessage, selection, hideSelection, fillSelection, brush };
 
-  const render = useCallback(() => {
+  const setViewportCamera = useCallback((next: Camera) => {
+    cameraRef.current = next;
+    setCamera(next);
+  }, []);
+
+  const render = useCallback((showProof = true, mode: 'exact' | 'preview' | 'progressive' = 'exact') => {
     const engine = renderer.current;
-    if (!engine) return;
+    if (!engine) return false;
     const sceneState = scene.current;
     const { width, height } = sceneState.size;
     const ratio = Math.min(window.devicePixelRatio || 1, engine.maxTextureSize / Math.max(width, height));
+    const { view } = viewport(cameraRef.current, sceneState.size, sceneState.doc.frame);
+    const pixelsWide = Math.max(1, Math.round(width * ratio));
+    const pixelsHigh = Math.max(1, Math.round(height * ratio));
+    const proof = showProof ? sceneState.proof : undefined;
     try {
-      engine.render(sceneState.doc, sceneState.view, Math.max(1, Math.round(width * ratio)), Math.max(1, Math.round(height * ratio)));
+      if (mode === 'preview' && engine.previewCamera(sceneState.doc, view, pixelsWide, pixelsHigh, proof)) return false;
+      if (mode === 'progressive') {
+        const more = engine.renderProgressive(sceneState.doc, view, pixelsWide, pixelsHigh, proof, strokePriority.current);
+        if (more !== null) return more;
+      }
+      engine.render(sceneState.doc, view, pixelsWide, pixelsHigh, proof, true, sceneState.activeLayer);
     } catch (error) {
       sceneState.onMessage(String(error instanceof Error ? error.message : error));
     }
+    return false;
   }, []);
 
   const drawOverlay = useCallback(() => {
     const surface = overlay.current;
-    const { size, view, selection, hideSelection, fillSelection, brush } = scene.current;
+    const { doc, size, selection, hideSelection, fillSelection, brush } = scene.current;
+    const { view } = viewport(cameraRef.current, size, doc.frame);
     if (!surface) return;
     const width = Math.max(1, Math.ceil(size.width));
     const height = Math.max(1, Math.ceil(size.height));
@@ -128,15 +165,21 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
     if (!hideSelection && selection && (selection.edits || fillSelection)) {
       let cached = overlayMask.current;
       const key = [view.x, view.y, view.width, view.height, width, height].join('/');
-      if (cached?.mask !== selection || cached.key !== key) {
+      if (cached?.mask !== selection || (!overlayNeedsExact.current && cached.key !== key)) {
         const image = rasterMask(selection, view, width, height, 0);
         const colored = context2D(image);
         colored.globalCompositeOperation = 'source-in';
         colored.fillStyle = '#448ce943';
         colored.fillRect(0, 0, width, height);
-        cached = overlayMask.current = { mask: selection, key, image };
+        cached = overlayMask.current = { mask: selection, key, image, view };
       }
-      ctx.drawImage(cached.image, 0, 0);
+      if (cached.key === key) ctx.drawImage(cached.image, 0, 0);
+      else {
+        const sx = width / view.width;
+        const sy = height / view.height;
+        ctx.drawImage(cached.image, (cached.view.x - view.x) * sx, (cached.view.y - view.y) * sy,
+          cached.view.width * sx, cached.view.height * sy);
+      }
     } else overlayMask.current = null;
     const active = gesture.current;
     if (active?.kind !== 'path' && active?.kind !== 'retouch') return;
@@ -167,11 +210,44 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
   }, [drawOverlay]);
 
   const schedule = useCallback(() => {
-    if (!queued.current) queued.current = requestAnimationFrame(() => {
+    function frame(time: number) {
       queued.current = 0;
-      render();
-    });
-  }, [render]);
+      const active = gesture.current;
+      const spraying = active?.kind === 'brush' && active.stroke.spraysWhileHeld;
+      if (spraying) active.stroke.advanceSpray(time);
+      const more = render(true, cameraMoving.current ? 'preview' : 'progressive');
+      if ((more || spraying) && !queued.current) queued.current = requestAnimationFrame(frame);
+      if (!more && !cameraMoving.current && overlayNeedsExact.current) {
+        overlayNeedsExact.current = false;
+        scheduleOverlay();
+      }
+    }
+    if (!queued.current) queued.current = requestAnimationFrame(frame);
+  }, [render, scheduleOverlay]);
+
+  const clearCameraTimer = useCallback(() => {
+    clearTimeout(cameraTimer.current);
+    cameraTimer.current = undefined;
+  }, []);
+
+  const finishNavigation = useCallback(() => {
+    clearCameraTimer();
+    if (!cameraMoving.current) return;
+    cameraMoving.current = false;
+    schedule();
+    scheduleOverlay();
+  }, [clearCameraTimer, schedule, scheduleOverlay]);
+
+  const moveCamera = useCallback((next: Camera, until: 'idle' | 'release') => {
+    clearCameraTimer();
+    cameraMoving.current = true;
+    overlayNeedsExact.current = true;
+    strokePriority.current = undefined;
+    setViewportCamera(next);
+    if (until === 'idle') cameraTimer.current = setTimeout(finishNavigation, cameraIdleMs);
+    schedule();
+    scheduleOverlay();
+  }, [clearCameraTimer, finishNavigation, schedule, scheduleOverlay, setViewportCamera]);
 
   useLayoutEffect(() => {
     const element = canvas.current!;
@@ -179,7 +255,7 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
       renderer.current?.dispose();
       renderer.current = null;
       try {
-        renderer.current = new CanvasRenderer(element);
+        renderer.current = new CanvasRenderer(element, 48 * 1024 * 1024);
         schedule();
       } catch (error) {
         scene.current.onMessage(error instanceof Error ? error.message : String(error));
@@ -202,6 +278,9 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
     observer.observe(stage.current!);
     return () => {
       observer.disconnect();
+      clearCameraTimer();
+      cameraMoving.current = false;
+      overlayNeedsExact.current = false;
       cancelAnimationFrame(queued.current);
       cancelAnimationFrame(overlayFrame.current);
       queued.current = 0;
@@ -213,37 +292,46 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
       renderer.current?.dispose();
       renderer.current = null;
     };
-  }, [schedule]);
+  }, [clearCameraTimer, schedule]);
 
-  useLayoutEffect(schedule, [schedule, doc, revision, view.x, view.y, view.width, view.height]);
+  useLayoutEffect(schedule, [schedule, doc, revision, proof, view.x, view.y, view.width, view.height]);
   useLayoutEffect(scheduleOverlay, [scheduleOverlay, selection, hideSelection, fillSelection, view.x, view.y, view.width, view.height, size]);
-  useEffect(() => {
-    setCamera({ scale: null, pan: { x: 0, y: 0 } });
-  }, [doc.id]);
+  useLayoutEffect(() => {
+    finishNavigation();
+    overlayNeedsExact.current = false;
+    strokePriority.current = undefined;
+    setViewportCamera(fitCamera);
+  }, [doc.id, finishNavigation, setViewportCamera]);
   useEffect(() => { onZoom(Math.max(1, Math.round(scale * 100))); }, [onZoom, scale]);
+  useEffect(() => { brushMasks.current?.clear(); }, [doc.id, selection]);
 
-  const zoomAt = useCallback((nextScale: number, point: Point) => {
-    const next = clamp(nextScale, .015, 8);
-    const world = { x: view.x + point.x / scale, y: view.y + point.y / scale };
-    setCamera({
+  const zoomAt = useCallback((change: (scale: number) => number, point: Point) => {
+    const { size, doc } = scene.current;
+    const old = cameraRef.current;
+    const { scale } = viewport(old, size, doc.frame);
+    const next = clamp(change(scale), .015, 8);
+    const x = point.x - size.width / 2;
+    const y = point.y - size.height / 2;
+    moveCamera({
       scale: next,
       pan: {
-        x: point.x - size.width / 2 - (world.x - doc.frame.x - doc.frame.width / 2) * next,
-        y: point.y - size.height / 2 - (world.y - doc.frame.y - doc.frame.height / 2) * next,
+        x: x - (x - old.pan.x) * next / scale,
+        y: y - (y - old.pan.y) * next / scale,
       },
-    });
-  }, [doc.frame, scale, size, view.x, view.y]);
+    }, 'idle');
+  }, [moveCamera]);
 
   useEffect(() => {
     if (zoomRequest.id === lastRequest.current) return;
     lastRequest.current = zoomRequest.id;
     if (zoomRequest.kind === 'fit') {
-      setCamera({ scale: null, pan: { x: 0, y: 0 } });
+      finishNavigation();
+      setViewportCamera(fitCamera);
     } else {
-      const next = zoomRequest.kind === 'actual' ? 1 : scale * (zoomRequest.kind === 'in' ? 1.25 : 0.8);
-      zoomAt(next, { x: size.width / 2, y: size.height / 2 });
+      zoomAt(scale => zoomRequest.kind === 'actual' ? 1 : scale * (zoomRequest.kind === 'in' ? 1.25 : 0.8),
+        { x: size.width / 2, y: size.height / 2 });
     }
-  }, [scale, size, zoomAt, zoomRequest]);
+  }, [finishNavigation, setViewportCamera, size, zoomAt, zoomRequest]);
 
   useEffect(() => {
     const element = stage.current!;
@@ -252,16 +340,17 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
       if (gesture.current) return;
       if (event.shiftKey) {
         const dx = event.deltaX || event.deltaY;
-        setCamera(previous => ({ scale, pan: { x: previous.pan.x - dx, y: previous.pan.y } }));
+        const { scale, pan } = cameraRef.current;
+        moveCamera({ scale, pan: { x: pan.x - dx, y: pan.y } }, 'idle');
         return;
       }
       const box = element.getBoundingClientRect();
       const factor = Math.exp(-clamp(event.deltaY, -140, 140) * .003);
-      zoomAt(scale * factor, { x: event.clientX - box.left, y: event.clientY - box.top });
+      zoomAt(scale => scale * factor, { x: event.clientX - box.left, y: event.clientY - box.top });
     }
     element.addEventListener('wheel', wheel, { passive: false });
     return () => element.removeEventListener('wheel', wheel);
-  }, [scale, zoomAt]);
+  }, [moveCamera, zoomAt]);
 
   useEffect(() => {
     function down(event: KeyboardEvent) {
@@ -310,12 +399,19 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
 
   function worldPoint(event: { clientX: number; clientY: number }) {
     const point = screenPoint(event);
+    const { view, scale } = viewport(cameraRef.current, size, doc.frame);
     return { x: view.x + point.x / scale, y: view.y + point.y / scale };
   }
 
-  function setCursor(event: PointerEvent<HTMLDivElement>) {
+  function panTo(active: Pan, point: Point) {
+    const camera = cameraRef.current;
+    const x = active.pan.x + point.x - active.start.x;
+    const y = active.pan.y + point.y - active.start.y;
+    if (x !== camera.pan.x || y !== camera.pan.y) moveCamera({ ...camera, pan: { x, y } }, 'release');
+  }
+
+  function setCursor(event: PointerEvent<HTMLDivElement>, point: Point) {
     const element = cursor.current!;
-    const point = screenPoint(event);
     const enabled = !grabKey && hasBrushSize(tool) && event.pointerType !== 'touch';
     element.hidden = !enabled;
     if (!enabled) return;
@@ -325,18 +421,21 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
     element.style.transform = 'translate(' + (point.x - diameter / 2) + 'px,' + (point.y - diameter / 2) + 'px)';
   }
 
-  function strokePoint(event: globalThis.PointerEvent) {
-    return { ...worldPoint(event), pressure: event.pointerType === 'pen' && event.pressure > 0 ? event.pressure : 1 };
-  }
-
   function pointerDown(event: PointerEvent<HTMLDivElement>) {
     if (busy || gesture.current || (event.button !== 0 && event.button !== 1)) return;
+    const panning = tool === 'hand' || space.current || event.button === 1;
+    if (panning) clearCameraTimer();
+    else finishNavigation();
     const point = worldPoint(event);
     const pointer = event.pointerId;
-    const mode = event.altKey ? 'subtract' : event.shiftKey ? 'add' : selectionMode;
+    const mode = event.altKey && event.shiftKey && !fillSelection ? 'intersect'
+      : event.altKey ? 'subtract' : event.shiftKey ? 'add' : selectionMode;
     event.preventDefault();
-    if (tool === 'hand' || space.current || event.button === 1) {
-      gesture.current = { kind: 'pan', pointer, start: screenPoint(event), pan: camera.pan };
+    if (panning) {
+      gesture.current = { kind: 'pan', pointer, start: screenPoint(event), pan: cameraRef.current.pan };
+    } else if (tool === 'text') {
+      if (intersection(doc.frame, { ...point, width: 1, height: 1 })) onText(point);
+      return;
     } else if (tool === 'select' || tool === 'crop') {
       gesture.current = { kind: 'rect', pointer, start: point, mode: tool === 'crop' ? 'replace' : mode };
     } else if (tool === 'subject') {
@@ -359,12 +458,21 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
     } else if (tool === 'sample') {
       const engine = renderer.current;
       if (engine) {
-        render();
+        const wide = doc.workingSpace === P3_16;
+        render(wide);
         const screen = screenPoint(event);
-        const pixel = engine.sample(Math.floor(screen.x * engine.canvas.width / size.width), Math.floor(screen.y * engine.canvas.height / size.height));
+        const x = Math.floor(screen.x * engine.canvas.width / size.width);
+        const y = Math.floor(screen.y * engine.canvas.height / size.height);
+        const hex = (value: number) => Math.min(255, Math.round(value)).toString(16).padStart(2, '0');
+        if (wide) {
+          const rgb = engine.sampleP3(x, y);
+          if (rgb) onColor('#' + rgb.map(channel => hex(channel / 257)).join(''), rgb);
+          return;
+        }
+        const pixel = engine.sample(x, y);
+        if (proof) schedule();
         if (pixel[3]) {
-          const rgb = Array.from(pixel.slice(0, 3)).map(channel => Math.min(255, Math.round(channel * 255 / pixel[3])).toString(16).padStart(2, '0'));
-          onColor('#' + rgb.join(''));
+          onColor('#' + Array.from(pixel.slice(0, 3), channel => hex(channel * 255 / pixel[3])).join(''));
         }
       }
       return;
@@ -373,25 +481,32 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
         onMessage('请选择一个可见、未锁定的像素图层。');
         return;
       }
+      if (selected.kind === 'text' && tool !== 'move') {
+        onMessage('使用移动工具定位文字，或选择像素图层后绘制。');
+        return;
+      }
       const target = event.target instanceof HTMLElement ? event.target : null;
       const transform = tool === 'transform' ? target?.dataset.transformHandle : undefined;
-      if (transform !== undefined) {
+      if (transform !== undefined && selected.kind === 'raster') {
         gesture.current = { kind: 'transform', pointer, start: point, layer: selected,
           handle: transform === 'rotate' ? 'rotate' : Number(transform) };
       } else if (tool === 'move' || tool === 'transform') {
-        if (tool === 'transform') {
+        if (tool === 'transform' && selected.kind === 'raster') {
           const local = toLocal(point, selected.placement, selected.surface);
           if (local.x < 0 || local.y < 0 || local.x > selected.surface.width || local.y > selected.surface.height) return;
         }
         gesture.current = { kind: 'move', pointer, start: point, layer: selected };
-      } else {
+      } else if (selected.kind === 'raster') {
         const clip = selection ? clipMask(selection, doc.frame) : doc.frame;
         if (!clip) return;
-        const stroke = new BrushStroke(selected, brush, clip, tool === 'erase');
+        const stroke = new BrushStroke(selected, brush, clip, tool === 'erase', brushMasks.current ??= new BrushMaskCache());
         gesture.current = { kind: 'brush', pointer, stroke };
-        stroke.add(strokePoint(event.nativeEvent));
+        const dab = { ...point, pressure: event.pointerType === 'pen' ? event.pressure : 1 };
+        stroke.add(dab, event.timeStamp);
+        if (stroke.spraysWhileHeld) stroke.advanceSpray(performance.now());
+        strokePriority.current = dab;
         schedule();
-      }
+      } else return;
     }
     setDragging(true);
     onGesture(true);
@@ -399,12 +514,21 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
   }
 
   function pointerMove(event: PointerEvent<HTMLDivElement>) {
-    setCursor(event);
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const cursorPoint = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+    setCursor(event, cursorPoint);
     const active = gesture.current;
     if (!active || active.pointer !== event.pointerId) return;
     if (active.kind === 'brush') {
+      // Project the whole packet with one layout read, before writing cursor styles again.
+      const { view, scale } = viewport(cameraRef.current, size, doc.frame);
       const coalesced = event.nativeEvent.getCoalescedEvents?.() ?? [];
-      (coalesced.length ? coalesced : [event.nativeEvent]).forEach(sample => active.stroke.add(strokePoint(sample)));
+      for (const sample of coalesced.length ? coalesced : [event.nativeEvent]) {
+        const dab = { x: view.x + (sample.clientX - bounds.left) / scale, y: view.y + (sample.clientY - bounds.top) / scale,
+          pressure: sample.pointerType === 'pen' ? sample.pressure : 1 };
+        active.stroke.add(dab, sample.timeStamp);
+        strokePriority.current = dab;
+      }
       schedule();
     } else if (active.kind === 'rect') {
       setRectPreview(intersection(doc.frame, pixelRect(active.start, worldPoint(event))));
@@ -412,8 +536,7 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
       appendPoint(active.points, worldPoint(event));
       scheduleOverlay();
     } else if (active.kind === 'pan') {
-      const point = screenPoint(event);
-      setCamera({ scale: camera.scale, pan: { x: active.pan.x + point.x - active.start.x, y: active.pan.y + point.y - active.start.y } });
+      panTo(active, cursorPoint);
     } else if (active.kind === 'transform') {
       const placement = dragPlacement(active, worldPoint(event), event.shiftKey);
       editor.previewLayer(active.layer.id, '变换图层', layer => layer.kind === 'raster' &&
@@ -422,11 +545,16 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
         ? { ...layer, placement } : layer);
     } else {
       const point = worldPoint(event);
-      const old = active.layer.placement;
+      const old = active.layer.kind === 'text' ? active.layer.origin : active.layer.placement;
       const x = old.x + Math.round(point.x - active.start.x);
       const y = old.y + Math.round(point.y - active.start.y);
-      editor.previewLayer(active.layer.id, '移动图层', layer => layer.kind === 'raster' &&
-        (x !== layer.placement.x || y !== layer.placement.y) ? { ...layer, placement: { ...old, x, y } } : layer);
+      editor.previewLayer(active.layer.id, '移动图层', layer => {
+        if (layer.kind === 'text') return x === layer.origin.x && y === layer.origin.y ? layer : { ...layer, origin: { x, y } };
+        if (layer.kind === 'raster') {
+          return x === layer.placement.x && y === layer.placement.y ? layer : { ...layer, placement: { ...layer.placement, x, y } };
+        }
+        return layer;
+      });
     }
   }
 
@@ -441,7 +569,9 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
         active.stroke.cancel();
         schedule();
       } else {
-        active.stroke.add(strokePoint(event.nativeEvent));
+        const dab = worldPoint(event);
+        active.stroke.endAt(dab, event.pointerType === 'pen' ? event.pressure : 1, event.timeStamp);
+        strokePriority.current = dab;
         const change = active.stroke.finish();
         if (change) editor.commitPixels(tool === 'erase' ? '橡皮擦' : '画笔笔画', change);
         schedule();
@@ -449,6 +579,9 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
     } else if (active.kind === 'move' || active.kind === 'transform') {
       if (cancel) editor.cancelPreview();
       else editor.commitPreview();
+    } else if (active.kind === 'pan') {
+      if (!cancel) panTo(active, screenPoint(event));
+      finishNavigation();
     } else if (active.kind === 'rect') {
       setRectPreview(null);
       if (cancel) return;
@@ -483,7 +616,7 @@ export function CanvasStage({ doc, revision, selected, editor, tool, brush, sele
     points.push(point);
   }
 
-  const transformLayer = tool === 'transform' && !grabKey && selected?.visible && !selected.locked ? selected : null;
+  const transformLayer = tool === 'transform' && !grabKey && selected?.kind === 'raster' && selected.visible && !selected.locked ? selected : null;
   const placement = transformLayer?.placement;
   const transformBox = transformLayer && placement && (() => {
     const { width, height } = transformLayer.surface;

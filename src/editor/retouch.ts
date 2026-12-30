@@ -42,7 +42,7 @@ export async function retouchLayer(doc: PaintDocument, mode: RetouchMode, points
   const stroke = combineMask(doc.frame, null, { kind: 'stroke', points, diameter: brush.size }, 'replace');
   const region = stroke && (selection ? intersection(stroke, selection) : stroke);
   if (!stroke || !region) return null;
-  const layer = pixels(mode === 'clone' ? '仿制图章' : '修复画笔', region);
+  const layer = pixels(mode === 'clone' ? '仿制图章' : '修复画笔', region, undefined, doc.workingSpace === 'display-p3-16');
   layer.opacity = brush.opacity;
   const dx = Math.round(donor.x - points[0].x);
   const dy = Math.round(donor.y - points[0].y);

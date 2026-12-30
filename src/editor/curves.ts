@@ -12,24 +12,25 @@ export function defaultCurves(): Curves {
   return { rgb: identityCurve(), red: identityCurve(), green: identityCurve(), blue: identityCurve() };
 }
 
+export function parseCurvePoints(value: unknown): Point[] {
+  if (!Array.isArray(value) || value.length < 2 || value.length > curvePointLimit) {
+    throw new Error('曲线控制点数无效。');
+  }
+  const points = value.map(item => {
+    const point = dictionary(item);
+    return { x: numberIn(point.x, 0, 1), y: numberIn(point.y, 0, 1) };
+  });
+  if (points[0].x !== 0 || points.at(-1)!.x !== 1 ||
+      points.some((point, index) => index > 0 && point.x - points[index - 1].x < 1e-6)) {
+    throw new Error('曲线控制点的输入值必须递增，并包含两个端点。');
+  }
+  return points;
+}
+
 export function parseCurves(value: unknown): Curves {
   const source = dictionary(value);
   const result = defaultCurves();
-  for (const channel of curveChannels) {
-    const points = source[channel];
-    if (!Array.isArray(points) || points.length < 2 || points.length > curvePointLimit) {
-      throw new Error('曲线控制点数无效。');
-    }
-    const parsed = points.map(item => {
-      const point = dictionary(item);
-      return { x: numberIn(point.x, 0, 1), y: numberIn(point.y, 0, 1) };
-    });
-    if (parsed[0].x !== 0 || parsed.at(-1)!.x !== 1 ||
-        parsed.some((point, index) => index > 0 && point.x - parsed[index - 1].x < 1e-6)) {
-      throw new Error('曲线控制点的输入值必须递增，并包含两个端点。');
-    }
-    result[channel] = parsed;
-  }
+  for (const channel of curveChannels) result[channel] = parseCurvePoints(source[channel]);
   return result;
 }
 

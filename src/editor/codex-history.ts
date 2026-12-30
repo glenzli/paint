@@ -1,4 +1,6 @@
 import { type CodexTurn } from './codex';
+import { type PaintDocument } from './document';
+import { appliedPlanLayers } from './plans';
 
 interface ProjectHistory { projectId: string; turns: CodexTurn[] }
 
@@ -13,18 +15,25 @@ function readArchive(): ProjectHistory[] {
   return Array.isArray(saved) ? saved.filter(project => typeof project?.projectId === 'string' && Array.isArray(project.turns)) : [];
 }
 
-export function restoreCodexHistory(projectId: string): CodexTurn[] {
+export function restoreCodexHistory(doc: PaintDocument): CodexTurn[] {
   try {
-    const turns = readArchive().find(project => project.projectId === projectId)?.turns ?? [];
+    const turns = readArchive().find(project => project.projectId === doc.projectId)?.turns ?? [];
     return turns.slice(-maxTurns).filter(turn =>
       typeof turn?.id === 'string' && typeof turn.user === 'string' && typeof turn.scope === 'string'
-    ).map(turn => ({
-      id: turn.id, user: turn.user, scope: turn.scope,
-      reply: typeof turn.reply === 'string' ? turn.reply : undefined,
-      error: typeof turn.error === 'string' ? turn.error : turn.reply ? undefined : '上次回复未完成。',
-      review: turn.review === '提案待选' ? '上次会话的预览已结束' : typeof turn.review === 'string' ? turn.review : undefined,
-      acceptedLayers: Array.isArray(turn.acceptedLayers) ? turn.acceptedLayers.filter(id => typeof id === 'string') : undefined,
-    }));
+    ).map(turn => {
+      const plan = doc.plans?.find(item => item.turnId === turn.id);
+      const applied = appliedPlanLayers(doc.layers, plan);
+      let review = typeof turn.review === 'string' ? turn.review : undefined;
+      if (plan) review = applied.size ? '已采纳 ' + plan.layers.filter(layer => applied.has(layer.id)).map(layer => layer.name).join('、') : '提案待选';
+      else if (review === '提案待选') review = '上次会话的预览已结束';
+      return {
+        id: turn.id, user: turn.user, scope: turn.scope,
+        reply: typeof turn.reply === 'string' ? turn.reply : undefined,
+        error: typeof turn.error === 'string' ? turn.error : turn.reply ? undefined : '上次回复未完成。',
+        review,
+        acceptedLayers: plan ? [...applied.values()] : Array.isArray(turn.acceptedLayers) ? turn.acceptedLayers.filter(id => typeof id === 'string') : undefined,
+      };
+    });
   } catch {
     return [];
   }

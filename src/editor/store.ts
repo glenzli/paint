@@ -1,4 +1,6 @@
 import { type Layer, type PaintDocument, blankDocument } from './document';
+import { addLayerToStack, changeLayer, checkLayerTree, findLayer } from './layers';
+import { checkPlans, type SavedPlan } from './plans';
 
 export interface PixelChange {
   undo(): void;
@@ -10,6 +12,7 @@ interface Version { doc: PaintDocument; selectedId: string | null; version: numb
 interface Entry { before: Version; after: Version; change?: PixelChange; label: string }
 
 export interface EditorSnapshot extends Version {
+  planVersion: number;
   dirty: boolean;
   previewing: boolean;
   undoLabel?: string;
@@ -23,6 +26,8 @@ export class EditorStore {
   private clock = 0;
   private state: Version = { doc: blankDocument(), selectedId: null, version: 0 };
   private savedVersion = 0;
+  private planVersion = 0;
+  private savedPlanVersion = 0;
   private past: Entry[] = [];
   private future: Entry[] = [];
   private listeners = new Set<() => void>();
@@ -44,7 +49,8 @@ export class EditorStore {
   private publish() {
     this.snapshot = {
       ...this.state, doc: this.preview?.doc ?? this.state.doc,
-      dirty: this.state.version !== this.savedVersion || this.preview !== null,
+      planVersion: this.planVersion,
+      dirty: this.state.version !== this.savedVersion || this.planVersion !== this.savedPlanVersion || this.preview !== null,
       previewing: this.preview !== null,
       undoLabel: this.preview?.label ?? this.past.at(-1)?.label,
       redoLabel: this.preview ? undefined : this.future.at(-1)?.label,
@@ -53,34 +59,47 @@ export class EditorStore {
   }
 
   replace(doc: PaintDocument, saved = true, layerId?: string | null) {
-    const selectedId = doc.layers.find(layer => layer.id === layerId)?.id ?? doc.layers.at(-1)?.id ?? null;
+    const selectedId = findLayer(doc.layers, layerId)?.layer.id ?? doc.layers.at(-1)?.id ?? null;
     this.state = { doc, selectedId, version: ++this.clock };
     this.preview = null;
     this.past = [];
     this.future = [];
     this.savedVersion = saved ? this.state.version : -1;
+    this.savedPlanVersion = this.planVersion = 0;
     this.publish();
   }
 
-  markSaved(documentId: string, version: number) {
-    if (this.state.doc.id === documentId) {
-      this.savedVersion = version;
+  markSaved(snapshot: EditorSnapshot) {
+    if (this.state.doc.id === snapshot.doc.id) {
+      this.savedVersion = snapshot.version;
+      this.savedPlanVersion = snapshot.planVersion;
       this.publish();
     }
   }
 
   select(id: string) {
     this.commitPreview();
-    if (id !== this.state.selectedId && this.state.doc.layers.some(layer => layer.id === id)) {
+    if (id !== this.state.selectedId && findLayer(this.state.doc.layers, id)) {
       this.state = { ...this.state, selectedId: id };
       this.publish();
     }
   }
 
+  editPlans(update: (plans: SavedPlan[]) => SavedPlan[]) {
+    const plans = update(this.state.doc.plans ?? []);
+    if (plans === this.state.doc.plans) return;
+    checkPlans(this.state.doc.layers, plans);
+    this.planVersion++;
+    this.state = { ...this.state, doc: { ...this.state.doc, plans } };
+    if (this.preview) this.preview.doc = { ...this.preview.doc, plans };
+    this.publish();
+  }
+
   private commit(doc: PaintDocument, label: string, selectedId: string | null, change?: PixelChange) {
     if (doc === this.state.doc && !change) return;
+    if (doc.plans !== this.state.doc.plans) this.planVersion++;
     const next = { doc, selectedId, version: ++this.clock };
-    this.past.push({ before: this.state, after: next, label, change });
+    this.past.push({ before: artworkVersion(this.state), after: artworkVersion(next), label, change });
     this.state = next;
     this.future = [];
     let bytes = this.past.reduce((total, entry) => total + (entry.change?.bytes ?? 0), 0);
@@ -106,8 +125,10 @@ export class EditorStore {
   edit(label: string, update: (doc: PaintDocument) => PaintDocument, selectedId?: string | null) {
     this.commitPreview();
     const next = update(this.state.doc);
+    if (next.layers !== this.state.doc.layers) checkLayerTree(next.layers);
+    if (next.plans !== this.state.doc.plans && next.plans) checkPlans(next.layers, next.plans);
     const selected = selectedId === undefined ? this.state.selectedId : selectedId;
-    this.commit(next, label, next.layers.some(layer => layer.id === selected) ? selected : next.layers.at(-1)?.id ?? null);
+    this.commit(next, label, findLayer(next.layers, selected) ? selected : next.layers.at(-1)?.id ?? null);
   }
 
   editLayer(id: string, label: string, update: (layer: Layer) => Layer) {
@@ -123,12 +144,7 @@ export class EditorStore {
   }
 
   addLayer(layer: Layer, label: string) {
-    this.edit(label, doc => {
-      const stack = [...doc.layers];
-      const index = stack.findIndex(candidate => candidate.id === this.state.selectedId);
-      stack.splice(index < 0 ? stack.length : index + 1, 0, layer);
-      return { ...doc, layers: stack };
-    }, layer.id);
+    this.edit(label, doc => ({ ...doc, layers: addLayerToStack(doc.layers, this.state.selectedId, layer) }), layer.id);
   }
 
   commitPixels(label: string, change: PixelChange) {
@@ -141,7 +157,7 @@ export class EditorStore {
     const entry = this.past.pop();
     if (!entry) return;
     entry.change?.undo();
-    this.state = entry.before;
+    this.restoreVersion(entry.before);
     this.future.push(entry);
     this.publish();
   }
@@ -151,18 +167,23 @@ export class EditorStore {
     const entry = this.future.pop();
     if (!entry) return;
     entry.change?.redo();
-    this.state = entry.after;
+    this.restoreVersion(entry.after);
     this.past.push(entry);
     this.publish();
   }
+
+  private restoreVersion(version: Version) {
+    // Undo reinstates the artwork. Plan selections and provenance stay current.
+    const { plans } = this.state.doc;
+    this.state = version.doc.plans === plans ? version : { ...version, doc: { ...version.doc, plans } };
+  }
+}
+
+function artworkVersion(version: Version): Version {
+  return version.doc.plans ? { ...version, doc: { ...version.doc, plans: undefined } } : version;
 }
 
 function withLayer(doc: PaintDocument, id: string, update: (layer: Layer) => Layer) {
-  const index = doc.layers.findIndex(layer => layer.id === id);
-  if (index < 0) return doc;
-  const layer = update(doc.layers[index]);
-  if (layer === doc.layers[index]) return doc;
-  const layers = [...doc.layers];
-  layers[index] = layer;
-  return { ...doc, layers };
+  const layers = changeLayer(doc.layers, id, update);
+  return layers === doc.layers ? doc : { ...doc, layers };
 }

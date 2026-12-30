@@ -1,6 +1,7 @@
 import { bounds, corners, intersection, pixelRect, type Point, type Rect } from './geometry';
 import { context2D, makeCanvas } from './raster';
 import { dictionary, numberIn } from './validation';
+import { U16_MAX } from './wide-color';
 
 export type MaskShape =
   | { kind: 'rect'; rect: Rect }
@@ -8,10 +9,10 @@ export type MaskShape =
   | { kind: 'stroke'; points: readonly Point[]; diameter: number }
   | { kind: 'raster'; origin: Point; right: Point; bottom: Point; raster: MaskRaster };
 
-export interface MaskRaster { width: number; height: number; alpha: Uint8Array<ArrayBuffer> }
+export interface MaskRaster { width: number; height: number; alpha: Uint8Array<ArrayBuffer> | Uint16Array<ArrayBuffer> }
 
-export type MaskMode = 'replace' | 'add' | 'subtract';
-export type MaskEdit = { mode: Exclude<MaskMode, 'replace'> | 'invert' | 'intersect'; shape: MaskShape };
+export type MaskMode = 'replace' | 'add' | 'subtract' | 'intersect';
+export type MaskEdit = { mode: Exclude<MaskMode, 'replace'> | 'invert'; shape: MaskShape };
 
 // Plain rectangles retain the original fast path. Edited outlines are replayed at the target scale.
 export interface Mask extends Rect {
@@ -20,6 +21,9 @@ export interface Mask extends Rect {
   boundary?: readonly Point[];
 }
 
+export interface SavedSelection { id: string; name: string; mask: Mask }
+
+export const MAX_SAVED_SELECTIONS = 48;
 export const MAX_MASK_POINTS = 4096;
 const MAX_MASK_EDITS = 256;
 
@@ -43,13 +47,15 @@ function maskEdits(mask: Mask): readonly MaskEdit[] {
 
 export function combineMask(frame: Rect, previous: Mask | null, shape: MaskShape, mode: MaskMode): Mask | null {
   const area = intersection(frame, shapeBounds(shape));
-  if (!area) return mode === 'replace' ? null : previous;
-  if (mode === 'subtract' && !previous) return null;
+  if (!area) return mode === 'replace' || mode === 'intersect' ? null : previous;
+  if ((mode === 'subtract' || mode === 'intersect') && !previous) return null;
   if ((mode === 'replace' || !previous) && shape.kind === 'rect') return area;
+  const box = previous && mode === 'intersect' ? intersection(previous, area)
+    : previous && mode === 'subtract' ? previous
+      : previous && mode === 'add' ? bounds([...corners(previous), ...corners(area)]) : area;
+  if (!box) return null;
   const base = mode === 'replace' || !previous ? [] : maskEdits(previous);
   if (base.length >= MAX_MASK_EDITS) throw new Error('选区已达到编辑上限，请先应用或重新选取。');
-  const box = mode === 'subtract' && previous ? previous
-    : mode === 'add' && previous ? bounds([...corners(previous), ...corners(area)]) : area;
   return { x: box.x, y: box.y, width: box.width, height: box.height,
     edits: [...base, { mode: mode === 'replace' ? 'add' : mode, shape }], feather: previous?.feather };
 }
@@ -107,7 +113,8 @@ function canvasForRaster(raster: MaskRaster) {
   const canvas = makeCanvas(raster.width, raster.height);
   const ctx = context2D(canvas);
   const pixels = ctx.createImageData(raster.width, raster.height);
-  for (let i = 0; i < raster.alpha.length; i++) pixels.data[4 * i + 3] = raster.alpha[i];
+  const scale = raster.alpha instanceof Uint16Array ? 1 / 257 : 1;
+  for (let i = 0; i < raster.alpha.length; i++) pixels.data[4 * i + 3] = raster.alpha[i] * scale;
   ctx.putImageData(pixels, 0, 0);
   rasterCanvases.set(raster, canvas);
   return canvas;
@@ -181,42 +188,166 @@ function hardMask(mask: Mask, region: Rect, width: number, height: number) {
   return canvas;
 }
 
-// The blur is sampled with a halo so overlapping tiles agree. Multiplying by the hard mask keeps the feather inside.
-export function rasterMask(mask: Mask, region: Rect, width: number, height: number, feather = mask.feather ?? 0): HTMLCanvasElement {
+function featherArea(region: Rect, width: number, height: number, feather: number) {
   const rx = Math.min(512, Math.round(feather * width / region.width));
   const ry = Math.min(512, Math.round(feather * height / region.height));
-  if ((!rx && !ry) || !intersection(mask, region)) return hardMask(mask, region, width, height);
   const padded = { x: region.x - rx * region.width / width, y: region.y - ry * region.height / height,
     width: region.width * (width + 2 * rx) / width, height: region.height * (height + 2 * ry) / height };
-  const source = hardMask(mask, padded, width + 2 * rx, height + 2 * ry);
-  const w = source.width;
-  const h = source.height;
-  const maskData = context2D(source, true).getImageData(0, 0, w, h).data;
+  return { padded, rx, ry };
+}
+
+// The halo keeps neighboring tiles in agreement. The hard coverage keeps feathering inside the outline.
+function featherCoverage(width: number, height: number, rx: number, ry: number, limit: number,
+  read: (index: number) => number, write: (index: number, value: number) => void) {
+  const w = width + 2 * rx;
+  const h = height + 2 * ry;
   const horizontal = new Float32Array(width * h);
   for (let y = 0; y < h; y++) {
     let total = 0;
     const row = y * w;
-    for (let x = 0; x < rx * 2 + 1; x++) total += maskData[(row + x) * 4 + 3];
+    for (let x = 0; x < rx * 2 + 1; x++) total += read(row + x);
     for (let x = 0; x < width; x++) {
       horizontal[y * width + x] = total / (rx * 2 + 1);
-      if (x + 1 < width) total += maskData[(row + x + 2 * rx + 1) * 4 + 3] - maskData[(row + x) * 4 + 3];
+      if (x + 1 < width) total += read(row + x + 2 * rx + 1) - read(row + x);
     }
   }
-  const output = makeCanvas(width, height);
-  const ctx = context2D(output, true);
-  const pixels = ctx.createImageData(width, height);
   for (let x = 0; x < width; x++) {
     let total = 0;
     for (let y = 0; y < ry * 2 + 1; y++) total += horizontal[y * width + x];
     for (let y = 0; y < height; y++) {
-      const original = maskData[((y + ry) * w + x + rx) * 4 + 3];
-      const density = total / ((ry * 2 + 1) * 255);
-      pixels.data[(y * width + x) * 4 + 3] = original * Math.max(0, Math.min(1, density * 2 - 1));
+      const original = read((y + ry) * w + x + rx);
+      const density = total / ((ry * 2 + 1) * limit);
+      write(y * width + x, original * Math.max(0, Math.min(1, density * 2 - 1)));
       if (y + 1 < height) total += horizontal[(y + 2 * ry + 1) * width + x] - horizontal[y * width + x];
     }
   }
+}
+
+function maskCanvas(data: ImageData, width: number, height: number, rx: number, ry: number) {
+  const output = makeCanvas(width, height);
+  const ctx = context2D(output, true);
+  if (!rx && !ry) {
+    ctx.putImageData(data, 0, 0);
+    return output;
+  }
+  const pixels = ctx.createImageData(width, height);
+  const source = data.data;
+  const target = pixels.data;
+  featherCoverage(width, height, rx, ry, 255, index => source[index * 4 + 3],
+    (index, value) => { target[index * 4 + 3] = value; });
   ctx.putImageData(pixels, 0, 0);
+  return output;
+}
+
+export function rasterMask(mask: Mask, region: Rect, width: number, height: number, feather = mask.feather ?? 0): HTMLCanvasElement {
+  const { padded, rx, ry } = featherArea(region, width, height, feather);
+  if ((!rx && !ry) || !intersection(mask, region)) return hardMask(mask, region, width, height);
+  const source = hardMask(mask, padded, width + 2 * rx, height + 2 * ry);
+  const data = context2D(source, true).getImageData(0, 0, source.width, source.height);
+  const output = maskCanvas(data, width, height, rx, ry);
   source.width = 1;
+  return output;
+}
+
+export function prepareMaskPages(mask: Mask, region: Rect, width: number, height: number, feather: number) {
+  const { padded, rx, ry } = featherArea(region, width, height, feather);
+  // Use the same hard outline as rasterMask. Canvas antialiasing can differ when the path is clipped to each page.
+  const source = hardMask(mask, padded, width + 2 * rx, height + 2 * ry);
+  const ctx = context2D(source, true);
+  return {
+    bytes: source.width * source.height * 4,
+    read(x: number, y: number, w: number, h: number) {
+      return maskCanvas(ctx.getImageData(x, y, w + 2 * rx, h + 2 * ry), w, h, rx, ry);
+    },
+    dispose() { source.width = 1; },
+  };
+}
+
+export function hasMask16(mask: Mask) {
+  return mask.edits?.some(({ shape }) => shape.kind === 'raster' && shape.raster.alpha instanceof Uint16Array) ?? false;
+}
+
+function shapeCoverage(shape: Extract<MaskShape, { kind: 'raster' }>, region: Rect, width: number, height: number,
+  sample: (index: number, value: number) => void) {
+  const { origin, right, bottom, raster } = shape;
+  const ax = right.x - origin.x, ay = right.y - origin.y;
+  const bx = bottom.x - origin.x, by = bottom.y - origin.y;
+  const determinant = ax * by - ay * bx;
+  if (!determinant) return;
+  const stepX = region.width / width;
+  const stepY = region.height / height;
+  const du = stepX * by / determinant;
+  const dv = -stepX * ay / determinant;
+  const { width: w, height: h, alpha } = raster;
+  const factor = alpha instanceof Uint16Array ? 1 : 257;
+  for (let y = 0; y < height; y++) {
+    const dy = region.y + (y + .5) * stepY - origin.y;
+    const dx = region.x + .5 * stepX - origin.x;
+    const u0 = (dx * by - dy * bx) / determinant;
+    const v0 = (dy * ax - dx * ay) / determinant;
+    for (let x = 0; x < width; x++) {
+      const u = u0 + x * du;
+      const v = v0 + x * dv;
+      if (u < 0 || u >= 1 || v < 0 || v >= 1) { sample(y * width + x, 0); continue; }
+      const sx = Math.max(0, u * w - .5);
+      const sy = Math.max(0, v * h - .5);
+      const left = Math.floor(sx), top = Math.floor(sy);
+      const right = Math.min(w - 1, left + 1), bottom = Math.min(h - 1, top + 1);
+      const mx = sx - left, my = sy - top;
+      const a = alpha[top * w + left] * (1 - mx) + alpha[top * w + right] * mx;
+      const b = alpha[bottom * w + left] * (1 - mx) + alpha[bottom * w + right] * mx;
+      sample(y * width + x, Math.round(factor * (a * (1 - my) + b * my)));
+    }
+  }
+}
+
+function gray8(mask: Mask, region: Rect, width: number, height: number, feather: number) {
+  const image = rasterMask(mask, region, width, height, feather);
+  const data = context2D(image, true).getImageData(0, 0, width, height).data;
+  image.width = 1;
+  return data;
+}
+
+function hardCoverage16(mask: Mask, region: Rect, width: number, height: number) {
+  const values = new Uint16Array(width * height);
+  const area = intersection(mask, region);
+  if (!area) return values;
+  for (const { mode, shape } of mask.edits ?? []) {
+    const compose = (index: number, src: number) => {
+      const dst = values[index];
+      const overlap = Math.round(dst * src / U16_MAX);
+      values[index] = mode === 'add' ? dst + src - overlap : mode === 'subtract' ? dst - overlap
+        : mode === 'intersect' ? overlap : dst + src - 2 * overlap;
+    };
+    if (shape.kind === 'raster') shapeCoverage(shape, region, width, height, compose);
+    else {
+      const box = { ...mask, boundary: undefined, edits: [{ mode: 'add' as const, shape }] };
+      const alpha = gray8(box, region, width, height, 0);
+      for (let i = 0; i < values.length; i++) compose(i, alpha[i * 4 + 3] * 257);
+    }
+  }
+  if (mask.boundary || area.width !== region.width || area.height !== region.height) {
+    const outline: Mask = { ...mask, boundary: undefined, edits: mask.boundary
+      ? [{ mode: 'add', shape: { kind: 'polygon', points: mask.boundary } }] : undefined };
+    const coverage = gray8(outline, region, width, height, 0);
+    for (let i = 0; i < values.length; i++) values[i] = Math.round(values[i] * coverage[i * 4 + 3] / 255);
+  }
+  return values;
+}
+
+export function rasterMask16(mask: Mask, region: Rect, width: number, height: number, feather = mask.feather ?? 0) {
+  if (!hasMask16(mask)) {
+    const source = gray8(mask, region, width, height, feather);
+    const output = new Uint16Array(width * height);
+    for (let i = 0; i < output.length; i++) output[i] = source[i * 4 + 3] * 257;
+    return output;
+  }
+  const { padded, rx, ry } = featherArea(region, width, height, feather);
+  if (!rx && !ry) return hardCoverage16(mask, region, width, height);
+  const source = hardCoverage16(mask, padded, width + 2 * rx, height + 2 * ry);
+  const output = new Uint16Array(width * height);
+  featherCoverage(width, height, rx, ry, U16_MAX, index => source[index],
+    (index, value) => { output[index] = Math.round(value); });
   return output;
 }
 

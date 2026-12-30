@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { FolderOpen, RotateCcw, SlidersHorizontal } from 'lucide-react';
+import { FolderOpen, Link2, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { adjustmentGroups, adjustmentLabel, adjustmentSpec, newAdjustmentEffect, type AdjustmentField, type AdjustmentType, type NumericEffect } from '../editor/adjustments';
 import { curveChannels, type CurveChannel } from '../editor/curves';
 import { type AdjustmentLayer } from '../editor/document';
@@ -12,10 +12,13 @@ const curveLabels: Record<CurveChannel, [string, string]> = {
   rgb: ['RGB', ''], red: ['红', '#cd5555'], green: ['绿', '#4a9c63'], blue: ['蓝', '#5583ce'],
 };
 
-export function AdjustmentPicker({ add, disabled, local = false }: { add: (type: AdjustmentType) => void; disabled: boolean; local?: boolean }) {
-  const label = local ? '新建局部调整' : '新建调整图层';
-  return <PanelPopover label={label} className={local ? 'button primary' : 'icon-button'} width={232} disabled={disabled}
-    trigger={local ? <><SlidersHorizontal size={14} />{label}</> : <SlidersHorizontal size={17} strokeWidth={1.75} />}>
+export function AdjustmentPicker({ add, disabled, mode = 'layer' }: {
+  add: (type: AdjustmentType) => void; disabled: boolean; mode?: 'layer' | 'local' | 'clipped';
+}) {
+  const label = mode === 'local' ? '新建局部调整' : mode === 'clipped' ? '新建剪贴调整' : '新建调整图层';
+  const Icon = mode === 'clipped' ? Link2 : SlidersHorizontal;
+  return <PanelPopover label={label} className={mode === 'local' ? 'button primary' : 'icon-button'} width={232} disabled={disabled}
+    trigger={mode === 'local' ? <><Icon size={14} />{label}</> : <Icon size={17} strokeWidth={1.75} />}>
     {close => <div className="adjustment-options">
       {adjustmentGroups.map(group => <section key={group.label}>
         <h3>{group.label}</h3>

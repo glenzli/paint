@@ -2,10 +2,9 @@ import { invoke } from '@tauri-apps/api/core';
 import { pixels, type PaintDocument } from './document';
 import { clamp, intersection, type Rect } from './geometry';
 import { rasterMask, type Mask } from './mask';
+import { REPAIR_SAMPLE_EDGE as edge, REPAIR_SAMPLE_TYPE, type RepairSource } from './plans';
 import { context2D, decodeImage, encodeCanvas, makeCanvas } from './raster';
 import { CanvasRenderer, drawSample } from './renderer';
-
-const edge = 512;
 
 interface RepairStatus { hasCredential: boolean; offersCompletion: boolean; offersSubjectSelection: boolean }
 
@@ -56,11 +55,16 @@ export function prepareRepair(doc: PaintDocument, mask: Mask): RepairCrop {
   return { region, work, mask, source: image.getImageData(0, 0, edge, edge), image: image.canvas, inputMask };
 }
 
-export function repairCropMatches(doc: PaintDocument, crop: RepairCrop) {
-  const image = renderedCrop(doc, crop.work);
+export function repairSource(crop: RepairCrop): RepairSource {
+  return { work: crop.work, sample: new Blob([crop.source.data], { type: REPAIR_SAMPLE_TYPE }) };
+}
+
+export async function repairCropMatches(doc: PaintDocument, source: RepairSource) {
+  const original = new Uint8Array(await source.sample.arrayBuffer());
+  const image = renderedCrop(doc, source.work);
   const data = image.getImageData(0, 0, edge, edge).data;
   image.canvas.width = 1;
-  return data.every((value, index) => value === crop.source.data[index]);
+  return data.length === original.length && data.every((value, index) => value === original[index]);
 }
 
 export async function runRepair(crop: RepairCrop, requestId: string, cancelled: () => boolean) {

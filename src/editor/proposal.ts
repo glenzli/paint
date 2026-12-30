@@ -1,10 +1,14 @@
-import { BrushStroke, defaultBrush } from './brush';
+import { AIRBRUSH_INTERVAL, BrushStroke, brushPreset, brushSpacing, defaultBrush, isBrushPreset } from './brush';
+import { ACTIVE_BRUSH_ID, type BrushPreferences } from './brush-library';
+import { isMediaPreset } from './brush-tip';
 import { numericEffect, parseAdjustment } from './adjustments';
 import { adjustment, pixels, setLayerMask, type Layer, type PaintDocument } from './document';
 import { pixelRect, type Rect } from './geometry';
 import { clipMask, type Mask } from './mask';
+import { MAX_PLAN_LAYERS, sameFrame } from './plans';
 import { context2D, encodeCanvas, loadSource, makeCanvas } from './raster';
 import { dictionary, numberIn } from './validation';
+import { P3_16, workingHex } from './wide-color';
 
 interface ProposalBinding {
   documentId: string;
@@ -15,11 +19,12 @@ export interface Proposal extends ProposalBinding {
   name: string;
   layers: Layer[];
   activeLayerId?: string;
+  selection?: Mask;
 }
 
-export async function readProposal(file: File, doc: PaintDocument, selection: Mask | null): Promise<Proposal> {
+export async function readProposal(file: File, doc: PaintDocument, selection: Mask | null, brushes?: BrushPreferences): Promise<Proposal> {
   if (file.size > 128 * 1024) throw new Error('提案文件超过 128 KB。');
-  return buildProposal(JSON.parse(await file.text()), doc, selection);
+  return buildProposal(JSON.parse(await file.text()), doc, selection, brushes);
 }
 
 export async function buildSketchProposal(bytes: ArrayBuffer, doc: PaintDocument, selection: Mask | null): Promise<Proposal> {
@@ -27,10 +32,10 @@ export async function buildSketchProposal(bytes: ArrayBuffer, doc: PaintDocument
   if (!region) throw new Error('草图选区与画布不相交。');
   let source = await loadSource(new Blob([bytes], { type: 'image/png' }));
   const input = source.image;
-  const scale = Math.min(region.width / input.naturalWidth, region.height / input.naturalHeight);
-  const width = Math.max(1, Math.round(input.naturalWidth * scale));
-  const height = Math.max(1, Math.round(input.naturalHeight * scale));
-  if (width !== input.naturalWidth || height !== input.naturalHeight) {
+  const scale = Math.min(region.width / input.width, region.height / input.height);
+  const width = Math.max(1, Math.round(input.width * scale));
+  const height = Math.max(1, Math.round(input.height * scale));
+  if (width !== input.width || height !== input.height) {
     const fitted = makeCanvas(width, height);
     context2D(fitted).drawImage(input, 0, 0, width, height);
     const resized = await encodeCanvas(fitted);
@@ -39,7 +44,7 @@ export async function buildSketchProposal(bytes: ArrayBuffer, doc: PaintDocument
   }
   const layer = pixels('草图生成', region, source);
   return { name: '草图生成', documentId: doc.id, frame: doc.frame, activeLayerId: layer.id,
-    layers: [selection ? setLayerMask(layer, region) : layer] };
+    layers: [selection ? setLayerMask(layer, region) : layer], selection: selection ? region : undefined };
 }
 
 function actionName(value: unknown, fallback: string) {
@@ -59,9 +64,9 @@ function adjustmentMask(region: unknown, clip: Mask): Mask {
   return mask;
 }
 
-export function buildProposal(input: unknown, doc: PaintDocument, selection: Mask | null): Proposal {
+export function buildProposal(input: unknown, doc: PaintDocument, selection: Mask | null, brushes?: BrushPreferences): Proposal {
   const data = dictionary(input);
-  if (data.version !== 1 || !Array.isArray(data.actions) || !data.actions.length || data.actions.length > 32) {
+  if (data.version !== 1 || !Array.isArray(data.actions) || !data.actions.length || data.actions.length > MAX_PLAN_LAYERS) {
     throw new Error('提案需要 1 至 32 条有效操作。');
   }
   const name = actionName(data.name, '协作提案');
@@ -70,6 +75,7 @@ export function buildProposal(input: unknown, doc: PaintDocument, selection: Mas
   if (!clip) throw new Error('协作选区与画布不相交。');
   const layers: Layer[] = [];
   let totalStamps = 0;
+  let materialPixels = 0;
   for (const entry of data.actions) {
     const action = dictionary(entry);
     if (action.kind === 'adjustment') {
@@ -83,8 +89,18 @@ export function buildProposal(input: unknown, doc: PaintDocument, selection: Mas
     if (action.kind !== 'stroke' || !Array.isArray(action.points) || !action.points.length || action.points.length > 256) {
       throw new Error('提案的笔画坐标无效。');
     }
-    const color = typeof action.color === 'string' && /^#[0-9a-f]{6}$/i.test(action.color) ? action.color : defaultBrush.color;
-    const size = numberIn(action.size ?? defaultBrush.size, 1, 128);
+    const { brushId } = action;
+    const referenced = brushId === ACTIVE_BRUSH_ID ? brushes?.brush : brushes?.savedBrushes.find(item => item.id === brushId)?.brush;
+    if (brushId != null && !referenced) throw new Error('提案引用的笔刷已不可用。');
+    const { preset } = action;
+    if (preset != null && !isBrushPreset(preset)) throw new Error('提案使用了未知笔刷。');
+    // Older proposals named only a medium. Keep their previous unstabilized rendering.
+    const base = referenced ?? (preset ? { ...brushPreset(defaultBrush, preset), stabilization: undefined } : { ...defaultBrush, hardness: .8 });
+    const override = typeof action.color === 'string' && /^#[0-9a-f]{6}$/i.test(action.color) ? action.color : undefined;
+    const color = override ?? base.color;
+    const size = numberIn(action.size ?? base.size, 1, referenced ? 256 : 128);
+    const holdMs = numberIn(action.holdMs ?? 0, 0, 1200);
+    if (holdMs && base.preset !== 'airbrush') throw new Error('只有喷枪支持停笔积色。');
     const points = action.points.map(input => {
       if (!Array.isArray(input) || input.length < 2 || input.length > 3) throw new Error('笔画坐标格式无效。');
       return {
@@ -95,21 +111,25 @@ export function buildProposal(input: unknown, doc: PaintDocument, selection: Mas
     });
     const length = points.slice(1).reduce((sum, point, index) =>
       sum + Math.hypot(point.x - points[index].x, point.y - points[index].y), 0);
-    totalStamps += 1 + Math.ceil(length / Math.max(.65, size * .13));
-    if (totalStamps > 24_000) throw new Error('提案中的笔画跨度过大。');
-    const drawing = pixels(actionName(action.name, '笔画 ' + (layers.length + 1)), frame);
+    const dabs = 1 + Math.ceil(length / brushSpacing(size, base.preset));
+    totalStamps += dabs + Math.ceil(holdMs / AIRBRUSH_INTERVAL);
+    if (referenced || isMediaPreset(base.preset)) materialPixels += (dabs + 1) * (size + 2) ** 2;
+    if (totalStamps > 24_000 || materialPixels > 40_000_000) throw new Error('提案中的笔画跨度过大。');
+    const wide = doc.workingSpace === P3_16;
+    const drawing = pixels(actionName(action.name, '笔画 ' + (layers.length + 1)), frame, undefined, wide);
     const stroke = new BrushStroke(drawing, {
-      ...defaultBrush, color, size, hardness: numberIn(action.hardness ?? .8, 0, 1),
-      opacity: numberIn(action.opacity ?? 1, 0, 1),
+      ...base, color: wide && (override || !referenced) ? workingHex(color, true) : color, p3Color: override ? undefined : base.p3Color,
+      size, hardness: numberIn(action.hardness ?? base.hardness, 0, 1),
+      opacity: numberIn(action.opacity ?? base.opacity, 0, 1),
     }, clip);
     points.forEach(point => stroke.add(point));
+    stroke.sprayFor(holdMs);
+    stroke.flush();
     layers.push(drawing);
   }
-  return { name, documentId: doc.id, frame, layers };
+  return { name, documentId: doc.id, frame, layers, selection: selection ? clip : undefined };
 }
 
 export function appliesTo<T extends ProposalBinding>(proposal: T | null, doc: PaintDocument): proposal is T {
-  if (!proposal || proposal.documentId !== doc.id) return false;
-  const { frame } = proposal;
-  return frame.x === doc.frame.x && frame.y === doc.frame.y && frame.width === doc.frame.width && frame.height === doc.frame.height;
+  return Boolean(proposal && proposal.documentId === doc.id && sameFrame(proposal.frame, doc.frame));
 }

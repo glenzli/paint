@@ -1,6 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { type Brush } from './brush';
+import { ACTIVE_BRUSH_ID, type BrushPreferences } from './brush-library';
 import { type PaintDocument } from './document';
 import { type Mask } from './mask';
 import { captureCanvas } from './renderer';
@@ -38,7 +38,8 @@ function dataUrl(blob: Blob): Promise<string> {
   });
 }
 
-export async function codexSnapshot(doc: PaintDocument, selection: Mask | null, brush: Brush, previousReview: string | null) {
+export async function codexSnapshot(doc: PaintDocument, selection: Mask | null,
+  { brush, savedBrushes, selectedBrushId }: BrushPreferences, previousReview: string | null) {
   const { canvas, crop } = await captureCanvas(doc, selection);
   const [image, detail] = await Promise.all([dataUrl(canvas), crop ? dataUrl(crop) : null]);
   return {
@@ -47,7 +48,11 @@ export async function codexSnapshot(doc: PaintDocument, selection: Mask | null, 
     context: {
       canvas: { width: doc.frame.width, height: doc.frame.height },
       selection: selection && { x: selection.x - doc.frame.x, y: selection.y - doc.frame.y, width: selection.width, height: selection.height },
-      activeBrush: { color: brush.color, size: brush.size, hardness: brush.hardness, opacity: brush.opacity },
+      activeBrush: { id: ACTIVE_BRUSH_ID, name: savedBrushes.find(item => item.id === selectedBrushId)?.name,
+        preset: brush.preset ?? 'round', color: brush.color, size: brush.size, hardness: brush.hardness,
+        opacity: brush.opacity, pressure: brush.pressure, pressureCurve: brush.pressureCurve ?? null,
+        stabilization: brush.stabilization ?? 0 },
+      savedBrushes: savedBrushes.map(item => ({ id: item.id, name: item.name, preset: item.brush.preset ?? 'round', size: item.brush.size })),
       previousReview,
     },
   };
