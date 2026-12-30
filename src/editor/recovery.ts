@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
-import { readFileStream, writeFileStream, type FileTicket, type ReadTicket } from './file-stream';
-import { decodeProject, encodeProject } from './project';
+import { appendFileChunks, fileChunkBytes, readFileStream, type ReadTicket } from './file-stream';
+import { decodeProject, encodeProjectParts } from './project';
 import { type EditorSnapshot, type EditorStore } from './store';
 
 const idleDelay = 1600;
@@ -10,8 +10,15 @@ const maxLayerId = 1024;
 const draftMagic = 0x50524431;
 
 type RecoveryStatus = { state: 'idle' | 'pending' | 'writing' | 'saved' } | { state: 'error'; message: string };
+interface RecoveryAsset { id: string; size: number }
+interface RecoveryReader { ticket: number; selectedId: string; assets: RecoveryAsset[] }
+interface RecoveryWriter { ticket: number; missing: number[] }
+
+const recoveryAssets = new WeakMap<Blob, string>();
 
 export async function readRecovery() {
+  const snapshot = await invoke<RecoveryReader | null>('read_recovery_snapshot');
+  if (snapshot) return readIncrementalRecovery(snapshot);
   const ticket = await invoke<ReadTicket | null>('read_recovery');
   if (!ticket) return null;
   const blob = await readFileStream(ticket);
@@ -27,14 +34,62 @@ export async function readRecovery() {
   return { doc, selectedId: selectedId || null };
 }
 
-async function encodeRecovery(snapshot: EditorSnapshot) {
-  const project = await encodeProject(snapshot.doc);
-  const layerId = new TextEncoder().encode(snapshot.selectedId ?? '');
-  if (layerId.length > maxLayerId) throw new Error('活动图层标识过长。');
-  const header = new DataView(new ArrayBuffer(headerBytes));
-  header.setUint32(0, draftMagic);
-  header.setUint16(4, layerId.byteLength, true);
-  return new Blob([header.buffer, layerId, project]);
+async function readIncrementalRecovery({ ticket, selectedId, assets }: RecoveryReader) {
+  try {
+    const prefix = new Blob([await invoke<ArrayBuffer>('read_recovery_prefix', { ticket })]);
+    const offsets = new Map<number, number>();
+    let size = prefix.size;
+    assets.forEach((asset, index) => {
+      offsets.set(size, index);
+      size += asset.size;
+    });
+    const decodedAssets = new Map<string, Promise<Blob>>();
+    function readAsset(index: number, type: string) {
+      const { id, size } = assets[index];
+      const key = id + '/' + type;
+      const cached = decodedAssets.get(key);
+      if (cached) return cached;
+      const pending = (async () => {
+        const chunks: BlobPart[] = [];
+        for (let offset = 0; offset < size; offset += fileChunkBytes) {
+          const length = Math.min(size - offset, fileChunkBytes);
+          const buffer = await invoke<ArrayBuffer>('read_recovery_asset', { ticket, index, offset, length });
+          if (buffer.byteLength !== length) throw new Error('自动保存资源不完整。');
+          chunks.push(new Blob([buffer]));
+        }
+        const blob = new Blob(chunks, { type });
+        recoveryAssets.set(blob, id);
+        return blob;
+      })();
+      decodedAssets.set(key, pending);
+      return pending;
+    }
+    const doc = await decodeProject({ size, slice(start, end, type = '') {
+      if (end <= prefix.size) return prefix.slice(start, end, type);
+      const index = offsets.get(start);
+      if (index === undefined || assets[index].size !== end - start) throw new Error('自动保存资源位置无效。');
+      return readAsset(index, type);
+    } });
+    return { doc, selectedId: selectedId || null };
+  } finally {
+    await invoke('close_recovery_snapshot', { ticket }).catch(() => undefined);
+  }
+}
+
+async function writeRecovery(prefix: Blob, assets: Blob[], selectedId: string) {
+  const entries = assets.map(blob => {
+    const id = recoveryAssets.get(blob) ?? crypto.randomUUID().replaceAll('-', '');
+    recoveryAssets.set(blob, id);
+    return { id, size: blob.size };
+  });
+  const { ticket, missing } = await invoke<RecoveryWriter>('start_recovery_update', { selectedId, prefixBytes: prefix.size, assets: entries });
+  try {
+    await appendFileChunks({ id: ticket }, new Blob([prefix, ...missing.map(index => assets[index])]), 'append_recovery_chunk');
+    await invoke('commit_recovery_update', { ticket });
+  } catch (error) {
+    await invoke('cancel_recovery_update', { ticket }).catch(() => undefined);
+    throw error;
+  }
 }
 
 function revision(snapshot: EditorSnapshot) {
@@ -143,11 +198,10 @@ export class ProjectRecovery {
       if (key === null) {
         await invoke('clear_recovery');
       } else {
-        const blob = await encodeRecovery(snapshot);
+        const { prefix, assets } = await encodeProjectParts(snapshot.doc);
         // Keeping this committed revision lets the next draft catch up with strokes made during the write.
         if (!this.active || this.replacing) return false;
-        const ticket = await invoke<FileTicket>('start_recovery_stream');
-        await writeFileStream(ticket, blob);
+        await writeRecovery(prefix, assets, snapshot.selectedId ?? '');
       }
       this.written = key;
       this.hasDraft = key !== null;

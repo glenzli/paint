@@ -49,6 +49,8 @@ type DiskPlan = Omit<SavedPlan, 'layers' | 'repairSource' | 'selection'> & {
 };
 
 const encodedTiles = new WeakMap<RasterTile, { revision: number; data: Promise<Blob> }>();
+const encodedMasks = new WeakMap<MaskRaster, Blob>();
+const encodedLookups = new WeakMap<Cube, Blob>();
 
 function encodeTile(tile: RasterTile) {
   const cached = encodedTiles.get(tile);
@@ -86,6 +88,11 @@ async function decodeWideTile(blob: Blob, count: number) {
 }
 
 export async function encodeProject(doc: PaintDocument) {
+  const { prefix, assets } = await encodeProjectParts(doc);
+  return new Blob([prefix, ...assets], { type: 'application/x-paint-project' });
+}
+
+export async function encodeProjectParts(doc: PaintDocument) {
   const snapshot = retainDocument(doc);
   try { return await encodeSnapshot(snapshot.doc); }
   finally { snapshot.release(); }
@@ -117,7 +124,9 @@ async function encodeSnapshot(doc: PaintDocument) {
       const { width, height, alpha } = shape.raster;
       const wide = alpha instanceof Uint16Array;
       hasWideMask ||= wide;
-      const data = maskAssets.get(shape.raster) ?? add(new Blob([alpha], { type: wide ? MASK16_ASSET_TYPE : MASK_ASSET_TYPE }));
+      const blob = encodedMasks.get(shape.raster) ?? new Blob([alpha], { type: wide ? MASK16_ASSET_TYPE : MASK_ASSET_TYPE });
+      encodedMasks.set(shape.raster, blob);
+      const data = maskAssets.get(shape.raster) ?? add(blob);
       maskAssets.set(shape.raster, data);
       return { mode, shape: { ...shape, raster: { width, height, data } } };
     }) };
@@ -129,7 +138,9 @@ async function encodeSnapshot(doc: PaintDocument) {
     let cube = null;
     if (effect.cube) {
       const { entries, ...metadata } = effect.cube;
-      const data = lookups.get(effect.cube) ?? add(new Blob([entries], { type: cubeAssetType }));
+      const blob = encodedLookups.get(effect.cube) ?? new Blob([entries], { type: cubeAssetType });
+      encodedLookups.set(effect.cube, blob);
+      const data = lookups.get(effect.cube) ?? add(blob);
       lookups.set(effect.cube, data);
       cube = { ...metadata, data };
     }
@@ -191,7 +202,7 @@ async function encodeSnapshot(doc: PaintDocument) {
   const view = new DataView(header);
   view.setUint32(0, FILE_MAGIC);
   view.setUint32(4, manifest.length, true);
-  return new Blob([header, manifest, ...assets], { type: 'application/x-paint-project' });
+  return { prefix: new Blob([header, manifest]), assets };
 }
 
 function fileText(value: unknown): string {
@@ -260,13 +271,19 @@ export async function isProject(blob: Blob) {
   return new DataView(await blob.slice(0, 4).arrayBuffer()).getUint32(0) === FILE_MAGIC;
 }
 
-export async function decodeProject(blob: Blob): Promise<PaintDocument> {
-  if (blob.size < 8 || blob.size > MAX_PROJECT_BYTES || !await isProject(blob)) throw new Error('无法识别 Paint 项目。');
-  const header = new DataView(await blob.slice(0, 8).arrayBuffer());
+export interface ProjectSource {
+  size: number;
+  slice(start: number, end: number, type?: string): Blob | Promise<Blob>;
+}
+
+export async function decodeProject(sourceFile: ProjectSource): Promise<PaintDocument> {
+  if (sourceFile.size < 8 || sourceFile.size > MAX_PROJECT_BYTES) throw new Error('无法识别 Paint 项目。');
+  const header = new DataView(await (await sourceFile.slice(0, 8)).arrayBuffer());
+  if (header.getUint32(0) !== FILE_MAGIC) throw new Error('无法识别 Paint 项目。');
   const manifestSize = header.getUint32(4, true);
   const assetsStart = 8 + manifestSize;
-  if (manifestSize > MAX_MANIFEST || assetsStart > blob.size) throw new Error('项目清单大小无效。');
-  const manifestBytes = await blob.slice(8, assetsStart).arrayBuffer();
+  if (manifestSize > MAX_MANIFEST || assetsStart > sourceFile.size) throw new Error('项目清单大小无效。');
+  const manifestBytes = await (await sourceFile.slice(8, assetsStart)).arrayBuffer();
   const manifest = dictionary(JSON.parse(new TextDecoder().decode(manifestBytes)));
   const fileVersion = manifest.version;
   if (typeof fileVersion !== 'number' || !Number.isInteger(fileVersion) || fileVersion < 1 || fileVersion > 12) {
@@ -280,13 +297,13 @@ export async function decodeProject(blob: Blob): Promise<PaintDocument> {
 
   function readAsset(value: unknown, expectedType?: string) {
     const asset = dictionary(value);
-    const offset = numberIn(asset.offset, 0, blob.size - assetsStart);
-    const size = numberIn(asset.size, 1, blob.size - assetsStart - offset);
+    const offset = numberIn(asset.offset, 0, sourceFile.size - assetsStart);
+    const size = numberIn(asset.size, 1, sourceFile.size - assetsStart - offset);
     if (!Number.isInteger(offset) || !Number.isInteger(size)) throw new Error('图像资源位置无效。');
     const type = expectedType ? (asset.type === expectedType ? expectedType : '')
       : typeof asset.type === 'string' && /^image\/(?:png|jpeg|webp|avif|bmp|tiff|gif)$/.test(asset.type) ? asset.type : '';
     if ((expectedType || asset.type) && !type) throw new Error('项目资源格式无效。');
-    return { offset, size, blob: blob.slice(assetsStart + offset, assetsStart + offset + size, type) };
+    return { offset, size, blob: async () => sourceFile.slice(assetsStart + offset, assetsStart + offset + size, type) };
   }
 
   const ids = new Set<string>();
@@ -303,9 +320,12 @@ export async function decodeProject(blob: Blob): Promise<PaintDocument> {
     const asset = readAsset(data.data, wide ? MASK16_ASSET_TYPE : MASK_ASSET_TYPE);
     if (asset.size !== width * height * (wide ? 2 : 1)) throw new Error('蒙版的尺寸与像素数据不匹配。');
     const cacheKey = [asset.offset, width, height, wide].join('/');
-    const raster = maskCache.get(cacheKey) ?? asset.blob.arrayBuffer().then(bytes => ({
-      width, height, alpha: wide ? new Uint16Array(bytes) : new Uint8Array(bytes),
-    }));
+    const raster = maskCache.get(cacheKey) ?? asset.blob().then(async blob => {
+      const bytes = await blob.arrayBuffer();
+      const raster = { width, height, alpha: wide ? new Uint16Array(bytes) : new Uint8Array(bytes) };
+      encodedMasks.set(raster, blob);
+      return raster;
+    });
     maskCache.set(cacheKey, raster);
     return raster;
   }
@@ -329,8 +349,13 @@ export async function decodeProject(blob: Blob): Promise<PaintDocument> {
           const asset = readAsset(info.data, cubeAssetType);
           const key = JSON.stringify([asset.offset, asset.size, info.name, info.size, info.min, info.max]);
           if (asset.size > 65 ** 3 * 12) throw new Error('查找表资源过大。');
-          const cube = lookupCache.get(key) ?? unpackCube(info, await asset.blob.arrayBuffer());
-          lookupCache.set(key, cube);
+          let cube = lookupCache.get(key);
+          if (!cube) {
+            const blob = await asset.blob();
+            cube = unpackCube(info, await blob.arrayBuffer());
+            lookupCache.set(key, cube);
+            encodedLookups.set(cube, blob);
+          }
           effect = { type: 'colorLookup', strength: numberIn(stored.strength, 0, 1), cube };
         } else {
           effect = parseAdjustment(stored);
@@ -370,7 +395,11 @@ export async function decodeProject(blob: Blob): Promise<PaintDocument> {
     if (data.source) {
       const asset = readAsset(data.source);
       const cacheKey = [asset.offset, asset.size, wide].join('/');
-      source = sourceCache.get(cacheKey) ?? await (wide ? loadP3Source(asset.blob) : loadSource(asset.blob));
+      source = sourceCache.get(cacheKey);
+      if (!source) {
+        const blob = await asset.blob();
+        source = await (wide ? loadP3Source(blob) : loadSource(blob));
+      }
       sourceCache.set(cacheKey, source);
       if (source.width !== width || source.height !== height) throw new Error('原图尺寸与图层不匹配。');
     }
@@ -382,14 +411,17 @@ export async function decodeProject(blob: Blob): Promise<PaintDocument> {
       const key = numberIn(tile.key, 0, maxTiles - 1);
       if (!Number.isInteger(key) || surface.edits.has(key)) throw new Error('像素区块索引无效。');
       const target = surface.editableTile(key);
+      const blob = await readAsset(tile.image, target.kind === 'p3' ? rgba16AssetType : undefined).blob();
       if (target.kind === 'p3') {
-        target.pixels.set(await decodeWideTile(readAsset(tile.image, rgba16AssetType).blob, target.pixels.length));
+        target.pixels.set(await decodeWideTile(blob, target.pixels.length));
       } else {
-        const bitmap = await decodeImage(readAsset(tile.image).blob);
+        const bitmap = await decodeImage(blob);
         if (bitmap.naturalWidth !== target.rect.width || bitmap.naturalHeight !== target.rect.height) throw new Error('像素区块尺寸无效。');
         target.ctx.clearRect(0, 0, target.rect.width, target.rect.height);
         target.ctx.drawImage(bitmap, 0, 0);
       }
+      // Recovery assets already have the encoded bytes for this tile revision.
+      if (!(sourceFile instanceof Blob)) encodedTiles.set(target, { revision: target.revision, data: Promise.resolve(blob) });
     }
     const mask = version >= 3 && data.mask != null ? await readMask(data.mask) : null;
     return { ...base, kind: 'raster', placement, surface, mask, clipped };
@@ -417,7 +449,7 @@ export async function decodeProject(blob: Blob): Promise<PaintDocument> {
       if (data.repairSource !== undefined) {
         const repair = dictionary(data.repairSource);
         const work = maskRectFrom(repair.work);
-        const sample = readAsset(repair.sample, REPAIR_SAMPLE_TYPE).blob;
+        const sample = await readAsset(repair.sample, REPAIR_SAMPLE_TYPE).blob();
         if (work.width !== work.height || work.width < 96 || work.width > 13_517 || sample.size !== REPAIR_SAMPLE_EDGE ** 2 * 4) {
           throw new Error('本地修复的参照像素无效。');
         }
@@ -448,7 +480,7 @@ export async function decodeProject(blob: Blob): Promise<PaintDocument> {
     const data = dictionary(manifest.printSetup);
     if (data.intent !== 'relative' && data.intent !== 'perceptual') throw new Error('打样转换意图无效。');
     const stored = data.profile === null ? null : dictionary(data.profile);
-    const profile = stored && await readPrintProfile(fileText(stored.name), readAsset(stored.data, iccAssetType).blob);
+    const profile = stored && await readPrintProfile(fileText(stored.name), await readAsset(stored.data, iccAssetType).blob());
     printSetup = { intent: data.intent, paper: fileFlag(data.paper), profile };
   }
   return { id: newId(), projectId, name: fileText(manifest.name), frame, layers, plans, selections, printSetup, workingSpace };

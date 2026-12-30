@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    fs::{self, File},
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
     sync::{
@@ -14,7 +14,7 @@ use tauri::{
 };
 use tempfile::{Builder, NamedTempFile};
 
-const MAX_CHUNK: usize = 4 * 1024 * 1024;
+pub(super) const MAX_CHUNK: usize = 4 * 1024 * 1024;
 const COPY_BUFFER: usize = 1024 * 1024;
 
 #[derive(Default)]
@@ -26,7 +26,7 @@ pub struct Streams {
 #[derive(Default)]
 struct Registry {
     pending: HashMap<u32, Pending>,
-    assembling: Option<PathBuf>,
+    assembling: bool,
 }
 
 struct AssemblySlot<'a>(&'a Mutex<Registry>);
@@ -34,7 +34,7 @@ struct AssemblySlot<'a>(&'a Mutex<Registry>);
 impl Drop for AssemblySlot<'_> {
     fn drop(&mut self) {
         if let Ok(mut registry) = self.0.lock() {
-            registry.assembling = None;
+            registry.assembling = false;
         }
     }
 }
@@ -44,7 +44,6 @@ struct Pending {
     temporary: NamedTempFile,
     length: usize,
     limit: usize,
-    recovery: bool,
     spool: Option<Spool>,
 }
 
@@ -75,27 +74,16 @@ pub enum StagedPart {
     Range { offset: usize, size: usize },
 }
 
-fn start(app: &AppHandle, target: PathBuf, recovery: bool, limit: usize) -> Result<Ticket, String> {
+fn start(app: &AppHandle, target: PathBuf, limit: usize) -> Result<Ticket, String> {
     let name = target
         .file_name()
         .ok_or("文件名无效")?
         .to_string_lossy()
         .into_owned();
     let parent = target.parent().ok_or("保存位置无效")?;
-    if recovery {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
     let streams = app.state::<Streams>();
     let mut registry = streams.files.lock().map_err(|error| error.to_string())?;
-    if registry
-        .assembling
-        .as_ref()
-        .is_some_and(|active| !recovery || *active == target)
-        || registry
-            .pending
-            .values()
-            .any(|file| file.recovery == recovery || file.target == target)
-    {
+    if registry.assembling || !registry.pending.is_empty() {
         return Err("已有一份文件正在保存。".into());
     }
     let temporary = Builder::new()
@@ -110,7 +98,6 @@ fn start(app: &AppHandle, target: PathBuf, recovery: bool, limit: usize) -> Resu
             temporary,
             length: 0,
             limit,
-            recovery,
             spool: None,
         },
     );
@@ -128,22 +115,8 @@ pub async fn start_file_stream(app: AppHandle, name: String) -> Result<Option<Ti
             crate::MAX_FILE_BYTES
         };
         crate::file_destination(&app, name)?
-            .map(|target| start(&app, target, false, limit))
+            .map(|target| start(&app, target, limit))
             .transpose()
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-pub async fn start_recovery_stream(app: AppHandle) -> Result<Ticket, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        start(
-            &app,
-            crate::recovery::draft_path(&app)?,
-            true,
-            crate::recovery::MAX_PACKET,
-        )
     })
     .await
     .map_err(|error| error.to_string())?
@@ -167,7 +140,7 @@ pub async fn append_file_stream(app: AppHandle, request: Request<'_>) -> Result<
     .map_err(|error| error.to_string())?
 }
 
-fn file_packet(request: Request<'_>) -> Result<(u32, Vec<u8>), String> {
+pub(super) fn file_packet(request: Request<'_>) -> Result<(u32, Vec<u8>), String> {
     let InvokeBody::Raw(packet) = request.body() else {
         return Err("需要二进制文件数据。".into());
     };
@@ -188,9 +161,6 @@ pub async fn stage_file_stream_chunk(
         let streams = app.state::<Streams>();
         let mut files = streams.files.lock().map_err(|error| error.to_string())?;
         let file = files.pending.get_mut(&id).ok_or("保存已结束。")?;
-        if file.recovery {
-            return Err("自动保存不接受暂存数据。".into());
-        }
         let offset = file.spool.as_ref().map_or(0, |spool| spool.length);
         file.reserve(offset, bytes.len())?;
         if file.spool.is_none() {
@@ -224,18 +194,9 @@ fn take_file(app: &AppHandle, id: u32) -> Result<Pending, String> {
         .ok_or_else(|| "保存已结束。".into())
 }
 
-fn publish(mut file: Pending) -> Result<(), String> {
+fn publish(file: Pending) -> Result<(), String> {
     if file.length == 0 {
         return Err("文件内容不完整。".into());
-    }
-    if file.recovery {
-        let prefix_len = file.length.min(crate::recovery::MAX_PREFIX);
-        let mut prefix = vec![0; prefix_len];
-        file.temporary
-            .rewind()
-            .and_then(|()| file.temporary.read_exact(&mut prefix))
-            .map_err(|error| error.to_string())?;
-        crate::recovery::validate_prefix(&prefix, file.length)?;
     }
     file.temporary
         .as_file()
@@ -244,14 +205,6 @@ fn publish(mut file: Pending) -> Result<(), String> {
     file.temporary
         .persist(&file.target)
         .map_err(|error| error.error.to_string())?;
-    #[cfg(unix)]
-    if file.recovery {
-        if let Some(parent) = file.target.parent() {
-            File::open(parent)
-                .and_then(|directory| directory.sync_all())
-                .map_err(|error| error.to_string())?;
-        }
-    }
     Ok(())
 }
 
@@ -262,10 +215,10 @@ pub async fn assemble_file_stream(
     parts: Vec<StagedPart>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        // Own the export ticket and let recovery keep using the shared stream registry.
+        // Keep the save slot reserved while assembling outside the registry lock.
         let streams = app.state::<Streams>();
         let mut registry = streams.files.lock().map_err(|error| error.to_string())?;
-        if registry.assembling.is_some() {
+        if registry.assembling {
             return Err("已有一份 PSB 正在拼装。".into());
         }
         let mut file = registry.pending.remove(&id).ok_or("保存已结束。")?;
@@ -273,7 +226,7 @@ pub async fn assemble_file_stream(
             return Err("PSB 输出位置已写入数据。".into());
         }
         let mut spool = file.spool.take().ok_or("保存没有可读取的暂存数据。")?;
-        registry.assembling = Some(file.target.clone());
+        registry.assembling = true;
         drop(registry);
         let _slot = AssemblySlot(&streams.files);
         let mut buffer = vec![0; COPY_BUFFER];

@@ -5,6 +5,7 @@ mod color;
 mod local_repair;
 mod read_stream;
 mod recovery;
+mod recovery_store;
 mod save_stream;
 mod subject_selection;
 
@@ -134,6 +135,7 @@ fn main() {
         .manage(color::DecodedImages::default())
         .manage(read_stream::Streams::default())
         .manage(save_stream::Streams::default())
+        .manage(recovery::Sessions::default())
         .invoke_handler(tauri::generate_handler![
             open_file,
             read_stream::read_file_stream_chunk,
@@ -141,7 +143,6 @@ fn main() {
             read_stream::close_file_read,
             save_file,
             save_stream::start_file_stream,
-            save_stream::start_recovery_stream,
             save_stream::append_file_stream,
             save_stream::stage_file_stream_chunk,
             save_stream::assemble_file_stream,
@@ -157,7 +158,14 @@ fn main() {
             color::export_p3_image,
             confirm_discard,
             recovery::read_recovery,
-            recovery::write_recovery,
+            recovery::read_recovery_snapshot,
+            recovery::read_recovery_prefix,
+            recovery::read_recovery_asset,
+            recovery::close_recovery_snapshot,
+            recovery::start_recovery_update,
+            recovery::append_recovery_chunk,
+            recovery::commit_recovery_update,
+            recovery::cancel_recovery_update,
             recovery::clear_recovery,
             codex::codex_models,
             codex::codex_chat,

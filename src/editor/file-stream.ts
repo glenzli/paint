@@ -50,10 +50,17 @@ export function cancelFileStream(ticket: FileTicket) {
   return invoke('cancel_file_stream', { id: ticket.id });
 }
 
-function filePacket(ticket: FileTicket) {
+function filePacket(ticket: Pick<FileTicket, 'id'>) {
   const header = new DataView(new ArrayBuffer(4));
   header.setUint32(0, ticket.id, true);
   return (chunk: BlobPart) => new Blob([header.buffer, chunk]).arrayBuffer();
+}
+
+export async function appendFileChunks(ticket: Pick<FileTicket, 'id'>, blob: Blob, command: 'append_file_stream' | 'append_recovery_chunk') {
+  const packet = filePacket(ticket);
+  for (let offset = 0; offset < blob.size; offset += fileChunkBytes) {
+    await invoke(command, await packet(blob.slice(offset, offset + fileChunkBytes)));
+  }
 }
 
 export function stagedFileStream(ticket: FileTicket) {
@@ -72,11 +79,8 @@ export function stagedFileStream(ticket: FileTicket) {
 }
 
 export async function writeFileStream(ticket: FileTicket, blob: Blob) {
-  const packet = filePacket(ticket);
   try {
-    for (let offset = 0; offset < blob.size; offset += fileChunkBytes) {
-      await invoke('append_file_stream', await packet(blob.slice(offset, offset + fileChunkBytes)));
-    }
+    await appendFileChunks(ticket, blob, 'append_file_stream');
     await invoke('finish_file_stream', { id: ticket.id });
   } catch (error) {
     await cancelFileStream(ticket).catch(() => undefined);
