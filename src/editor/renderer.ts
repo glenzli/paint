@@ -8,7 +8,7 @@ import { layerMask, type AdjustmentLayer, type ClipTarget, type Layer, type Pain
 import { effectCodes, loadEffectUniforms } from './effect-uniforms';
 import { bounds, clamp, corners, intersection, pixelRect, placementScale, toLocal, toWorld, union, type Point, type Rect } from './geometry';
 import { findLayer, listLayers } from './layers';
-import { clipMask, hasMask16, prepareMaskPages, rasterMask, rasterMask16, type Mask } from './mask';
+import { clipMask, featheredMaskPixels, hasMask16, prepareMaskPages, rasterMask, rasterMask16, type Mask } from './mask';
 import { context2D, encodeCanvas, makeCanvas, previewP3Tile, type RasterSurface, type RasterTile } from './raster';
 import { layerCompositeFragment, rasterFragment, rasterVertex, screenFragment, screenVertex } from './shaders';
 import { textBounds, textImage, textPoint } from './text';
@@ -74,6 +74,7 @@ const maxRegionalTextureBytes = 48 * 1024 * 1024;
 const overviewEdge = 768;
 const viewportTileEdge = 512;
 const viewportSliceMs = 7;
+const exportConversionRows = 8;
 const maskPageEdge = 256;
 const maxMaskPageSourceBytes = 64 * 1024 * 1024;
 
@@ -541,9 +542,18 @@ export class CanvasRenderer {
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     } else {
-      const image = rasterMask(mask, raster, width, height, feather);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
-      image.width = 1;
+      const pixels = featheredMaskPixels(mask, raster, width, height, feather);
+      if (pixels) {
+        const { buffer, byteOffset, byteLength } = pixels.data;
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+          new Uint8Array(buffer, byteOffset, byteLength));
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      } else {
+        const image = rasterMask(mask, raster, width, height, 0);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+        image.width = 1;
+      }
     }
   }
 
@@ -1398,11 +1408,27 @@ export class CanvasRenderer {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
     if (gl.getError() !== gl.NO_ERROR || gl.isContextLost()) throw new Error('无法读取 Display P3 16 位导出像素。');
-    for (let row = 0; row < height; row++) {
-      const source = (height - 1 - row) * width * 4;
+    const channels = width * 4;
+    const convert = (row: number) => {
+      const source = (height - 1 - row) * channels;
       const destination = ((atY + row) * destinationWidth + atX) * 4;
-      for (let channel = 0; channel < width * 4; channel++) {
-        image[destination + channel] = Math.round(Math.min(1, Math.max(0, rgba[source + channel])) * U16_MAX);
+      for (let channel = 0; channel < channels; channel++) {
+        const value = rgba[source + channel];
+        image[destination + channel] = value <= 0 ? 0 : value >= 1 ? U16_MAX : Math.round(value * U16_MAX);
+      }
+    };
+    if (!yieldWork) {
+      for (let row = 0; row < height; row++) convert(row);
+      return;
+    }
+    // GPU readback has finished, but quantizing a whole tile can still block the WebView.
+    let deadline = performance.now() + viewportSliceMs;
+    for (let row = 0; row < height;) {
+      const end = Math.min(row + exportConversionRows, height);
+      while (row < end) convert(row++);
+      if (row < height && performance.now() >= deadline) {
+        await yieldWork();
+        deadline = performance.now() + viewportSliceMs;
       }
     }
   }

@@ -196,30 +196,39 @@ function featherArea(region: Rect, width: number, height: number, feather: numbe
   return { padded, rx, ry };
 }
 
+type AlphaSamples = Uint8ClampedArray | Uint16Array;
+
 // The halo keeps neighboring tiles in agreement. The hard coverage keeps feathering inside the outline.
-function featherCoverage(width: number, height: number, rx: number, ry: number, limit: number,
-  read: (index: number) => number, write: (index: number, value: number) => void) {
-  for (const _ of featherSteps(width, height, rx, ry, limit, read, write)) { /* Complete the mask synchronously. */ }
+function featherCoverage(width: number, height: number, rx: number, ry: number,
+  source: AlphaSamples, output: AlphaSamples, outputStride = 1) {
+  for (const _ of featherSteps(width, height, rx, ry, source, output, outputStride)) { /* Complete the mask synchronously. */ }
 }
 
-function* featherSteps(width: number, height: number, rx: number, ry: number, limit: number,
-  read: (index: number) => number, write: (index: number, value: number) => void) {
+function* featherSteps(width: number, height: number, rx: number, ry: number,
+  source: AlphaSamples, output: AlphaSamples, outputStride = 1) {
+  // Canvas alpha is interleaved with RGB. Native 16-bit mask samples are contiguous.
+  const wide = source instanceof Uint16Array;
+  const sourceStride = wide ? 1 : 4;
+  const sourceAlpha = sourceStride - 1;
+  const outputAlpha = outputStride - 1;
   const w = width + 2 * rx;
   const h = height + 2 * ry;
+  const span = 2 * rx + 1;
   const horizontal = new Float32Array(width * h);
   for (let y = 0; y < h; y++) {
     let total = 0;
-    const row = y * w;
-    for (let x = 0; x < rx * 2 + 1; x++) total += read(row + x);
+    const row = y * w * sourceStride + sourceAlpha;
+    for (let x = 0; x < span; x++) total += source[row + x * sourceStride];
     for (let x = 0; x < width; x++) {
-      horizontal[y * width + x] = total / (rx * 2 + 1);
-      if (x + 1 < width) total += read(row + x + 2 * rx + 1) - read(row + x);
+      horizontal[y * width + x] = total / span;
+      if (x + 1 < width) total += source[row + (x + span) * sourceStride] - source[row + x * sourceStride];
     }
     if (y % 16 === 15) yield;
   }
   // Keep one running sum per column, visiting adjacent samples in memory.
   // Each sum still gets the same additions in the original order.
   const window = 2 * ry + 1;
+  const fullDensity = window * (wide ? U16_MAX : 255);
   const vertical = new Float64Array(width);
   for (let y = 0; y < window; y++) {
     const row = y * width;
@@ -228,11 +237,13 @@ function* featherSteps(width: number, height: number, rx: number, ry: number, li
   }
   for (let y = 0; y < height; y++) {
     const row = y * width;
-    const source = (y + ry) * w + rx;
+    const input = ((y + ry) * w + rx) * sourceStride + sourceAlpha;
+    const target = row * outputStride + outputAlpha;
     const next = (y + window) * width;
     for (let x = 0; x < width; x++) {
-      const density = vertical[x] / (window * limit);
-      write(row + x, read(source + x) * Math.max(0, Math.min(1, density * 2 - 1)));
+      const density = vertical[x] / fullDensity;
+      const alpha = source[input + x * sourceStride] * Math.max(0, Math.min(1, density * 2 - 1));
+      output[target + x * outputStride] = wide ? Math.round(alpha) : alpha;
     }
     if (y + 1 < height) {
       for (let x = 0; x < width; x++) vertical[x] += horizontal[next + x] - horizontal[row + x];
@@ -241,30 +252,31 @@ function* featherSteps(width: number, height: number, rx: number, ry: number, li
   }
 }
 
-function maskCanvas(data: ImageData, width: number, height: number, rx: number, ry: number) {
+function featherPixels(data: ImageData, width: number, height: number, rx: number, ry: number) {
+  const pixels = new ImageData(width, height);
+  featherCoverage(width, height, rx, ry, data.data, pixels.data, 4);
+  return pixels;
+}
+
+function maskCanvas(pixels: ImageData) {
+  const { width, height } = pixels;
   const output = makeCanvas(width, height);
-  const ctx = context2D(output, true);
-  if (!rx && !ry) {
-    ctx.putImageData(data, 0, 0);
-    return output;
-  }
-  const pixels = ctx.createImageData(width, height);
-  const source = data.data;
-  const target = pixels.data;
-  featherCoverage(width, height, rx, ry, 255, index => source[index * 4 + 3],
-    (index, value) => { target[index * 4 + 3] = value; });
-  ctx.putImageData(pixels, 0, 0);
+  context2D(output, true).putImageData(pixels, 0, 0);
   return output;
 }
 
-export function rasterMask(mask: Mask, region: Rect, width: number, height: number, feather = mask.feather ?? 0): HTMLCanvasElement {
+export function featheredMaskPixels(mask: Mask, region: Rect, width: number, height: number, feather: number) {
   const { padded, rx, ry } = featherArea(region, width, height, feather);
-  if ((!rx && !ry) || !intersection(mask, region)) return hardMask(mask, region, width, height);
+  if ((!rx && !ry) || !intersection(mask, region)) return null;
   const source = hardMask(mask, padded, width + 2 * rx, height + 2 * ry);
   const data = context2D(source, true).getImageData(0, 0, source.width, source.height);
-  const output = maskCanvas(data, width, height, rx, ry);
   source.width = 1;
-  return output;
+  return featherPixels(data, width, height, rx, ry);
+}
+
+export function rasterMask(mask: Mask, region: Rect, width: number, height: number, feather = mask.feather ?? 0): HTMLCanvasElement {
+  const pixels = featheredMaskPixels(mask, region, width, height, feather);
+  return pixels ? maskCanvas(pixels) : hardMask(mask, region, width, height);
 }
 
 export function prepareMaskPages(mask: Mask, region: Rect, width: number, height: number, feather: number) {
@@ -275,7 +287,8 @@ export function prepareMaskPages(mask: Mask, region: Rect, width: number, height
   return {
     bytes: source.width * source.height * 4,
     read(x: number, y: number, w: number, h: number) {
-      return maskCanvas(ctx.getImageData(x, y, w + 2 * rx, h + 2 * ry), w, h, rx, ry);
+      const data = ctx.getImageData(x, y, w + 2 * rx, h + 2 * ry);
+      return maskCanvas(rx || ry ? featherPixels(data, w, h, rx, ry) : data);
     },
     dispose() { source.width = 1; },
   };
@@ -320,7 +333,9 @@ function shapeCoverage(shape: Extract<MaskShape, { kind: 'raster' }>, region: Re
 }
 
 function gray8(mask: Mask, region: Rect, width: number, height: number, feather: number) {
-  const image = rasterMask(mask, region, width, height, feather);
+  const pixels = featheredMaskPixels(mask, region, width, height, feather);
+  if (pixels) return pixels.data;
+  const image = hardMask(mask, region, width, height);
   const data = context2D(image, true).getImageData(0, 0, width, height).data;
   image.width = 1;
   return data;
@@ -364,8 +379,7 @@ export function rasterMask16(mask: Mask, region: Rect, width: number, height: nu
   if (!rx && !ry) return hardCoverage16(mask, region, width, height);
   const source = hardCoverage16(mask, padded, width + 2 * rx, height + 2 * ry);
   const output = new Uint16Array(width * height);
-  featherCoverage(width, height, rx, ry, U16_MAX, index => source[index],
-    (index, value) => { output[index] = Math.round(value); });
+  featherCoverage(width, height, rx, ry, source, output);
   return output;
 }
 
@@ -385,16 +399,14 @@ export async function rasterMask16ForExport(mask: Mask, region: Rect, yieldWork:
   }
   if (hasMask16(mask)) {
     const source = hardCoverage16(mask, padded, width + 2 * rx, height + 2 * ry);
-    await render(featherSteps(width, height, rx, ry, U16_MAX, index => source[index],
-      (index, value) => { output[index] = Math.round(value); }));
+    await render(featherSteps(width, height, rx, ry, source, output));
   } else {
     const canvas = hardMask(mask, padded, width + 2 * rx, height + 2 * ry);
     const source = context2D(canvas, true).getImageData(0, 0, canvas.width, canvas.height).data;
     canvas.width = 1;
     // Keep the same conversion as the 8-bit canvas path, including tie rounding.
     const coverage = new Uint8ClampedArray(width * height);
-    await render(featherSteps(width, height, rx, ry, 255, index => source[index * 4 + 3],
-      (index, value) => { coverage[index] = value; }));
+    await render(featherSteps(width, height, rx, ry, source, coverage));
     for (let i = 0; i < output.length; i++) output[i] = coverage[i] * 257;
   }
   return output;
