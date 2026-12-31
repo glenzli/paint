@@ -1,5 +1,6 @@
 import { type Layer, type PaintDocument, blankDocument, newId } from './document';
 import { addLayerToStack, changeLayer, checkLayerTree, findLayer } from './layers';
+import { clipMask, type Mask } from './mask';
 import { checkPlans, type SavedPlan } from './plans';
 
 export interface PixelChange {
@@ -8,11 +9,12 @@ export interface PixelChange {
   bytes: number;
 }
 
-interface Version { doc: PaintDocument; selectedId: string | null; version: number }
+interface Version { doc: PaintDocument; selectedId: string | null; selectedIds: readonly string[]; version: number }
 interface Entry { before: Version; after: Version; change?: PixelChange; label: string }
 
 export interface EditorSnapshot extends Version {
   planVersion: number;
+  canReselect: boolean;
   dirty: boolean;
   previewing: boolean;
   undoLabel?: string;
@@ -24,7 +26,7 @@ const HISTORY_LENGTH = 60;
 
 export class EditorStore {
   private clock = 0;
-  private state: Version = { doc: { ...blankDocument(), artworkRevision: newId() }, selectedId: null, version: 0 };
+  private state: Version = { doc: { ...blankDocument(), artworkRevision: newId() }, selectedId: null, selectedIds: [], version: 0 };
   private savedVersion = 0;
   private planVersion = 0;
   private savedPlanVersion = 0;
@@ -32,10 +34,12 @@ export class EditorStore {
   private future: Entry[] = [];
   private listeners = new Set<() => void>();
   private preview: { doc: PaintDocument; label: string } | null = null;
+  private deselected: Mask | null = null;
   private snapshot!: EditorSnapshot;
 
   constructor() {
     this.state.selectedId = this.state.doc.layers.at(-1)?.id ?? null;
+    this.state.selectedIds = this.state.selectedId ? [this.state.selectedId] : [];
     this.publish();
   }
 
@@ -49,6 +53,7 @@ export class EditorStore {
   private publish() {
     this.snapshot = {
       ...this.state, doc: this.preview?.doc ?? this.state.doc,
+      canReselect: !this.state.doc.activeSelection && Boolean(this.deselected),
       planVersion: this.planVersion,
       dirty: this.state.version !== this.savedVersion || this.planVersion !== this.savedPlanVersion || this.preview !== null,
       previewing: this.preview !== null,
@@ -60,8 +65,10 @@ export class EditorStore {
 
   replace(doc: PaintDocument, saved = true, layerId?: string | null) {
     const selectedId = findLayer(doc.layers, layerId)?.layer.id ?? doc.layers.at(-1)?.id ?? null;
-    this.state = { doc: doc.artworkRevision ? doc : { ...doc, artworkRevision: newId() }, selectedId, version: ++this.clock };
+    this.state = { doc: doc.artworkRevision ? doc : { ...doc, artworkRevision: newId() },
+      selectedId, selectedIds: selectedId ? [selectedId] : [], version: ++this.clock };
     this.preview = null;
+    this.deselected = null;
     this.past = [];
     this.future = [];
     this.savedVersion = saved ? this.state.version : -1;
@@ -78,11 +85,30 @@ export class EditorStore {
   }
 
   select(id: string) {
+    if (findLayer(this.state.doc.layers, id)) this.selectLayers([id], id);
+  }
+
+  selectLayers(ids: readonly string[], primary: string | null) {
     this.commitPreview();
-    if (id !== this.state.selectedId && findLayer(this.state.doc.layers, id)) {
-      this.state = { ...this.state, selectedId: id };
-      this.publish();
-    }
+    const selectedIds = Array.from(new Set(ids)).filter(id => Boolean(findLayer(this.state.doc.layers, id)));
+    const selectedId = primary && selectedIds.includes(primary) ? primary : selectedIds.at(-1) ?? null;
+    if (selectedId === this.state.selectedId && selectedIds.length === this.state.selectedIds.length
+      && selectedIds.every((id, i) => id === this.state.selectedIds[i])) return;
+    this.state = { ...this.state, selectedId, selectedIds };
+    this.publish();
+  }
+
+  setSelection(mask: Mask | null, label = mask ? '修改选区' : '取消选区') {
+    this.commitPreview();
+    const { doc } = this.state;
+    const activeSelection = (mask && clipMask(mask, doc.frame)) ?? undefined;
+    if (activeSelection === doc.activeSelection) return;
+    if (!activeSelection && doc.activeSelection) this.deselected = doc.activeSelection;
+    this.commit({ ...doc, activeSelection }, label, this.state.selectedId);
+  }
+
+  reselect() {
+    if (!this.state.doc.activeSelection && this.deselected) this.setSelection(this.deselected, '重选上一次选区');
   }
 
   editPlans(update: (plans: SavedPlan[]) => SavedPlan[]) {
@@ -95,12 +121,12 @@ export class EditorStore {
     this.publish();
   }
 
-  private commit(doc: PaintDocument, label: string, selectedId: string | null, change?: PixelChange) {
+  private commit(doc: PaintDocument, label: string, selectedId: string | null, change?: PixelChange, selectedIds = this.state.selectedIds) {
     if (doc === this.state.doc && !change) return;
     if (doc.plans !== this.state.doc.plans) this.planVersion++;
     const before = this.state.doc;
     const artworkChanged = Boolean(change) || doc.layers !== before.layers || doc.frame !== before.frame || doc.workingSpace !== before.workingSpace;
-    const next = { doc: artworkChanged ? { ...doc, artworkRevision: newId() } : doc, selectedId, version: ++this.clock };
+    const next = { doc: artworkChanged ? { ...doc, artworkRevision: newId() } : doc, selectedId, selectedIds, version: ++this.clock };
     this.past.push({ before: artworkVersion(this.state), after: artworkVersion(next), label, change });
     this.state = next;
     this.future = [];
@@ -129,8 +155,12 @@ export class EditorStore {
     const next = update(this.state.doc);
     if (next.layers !== this.state.doc.layers) checkLayerTree(next.layers);
     if (next.plans !== this.state.doc.plans && next.plans) checkPlans(next.layers, next.plans);
-    const selected = selectedId === undefined ? this.state.selectedId : selectedId;
-    this.commit(next, label, findLayer(next.layers, selected) ? selected : next.layers.at(-1)?.id ?? null);
+    const previous = selectedId === undefined ? this.state.selectedIds : selectedId ? [selectedId] : [];
+    const valid = next.layers === this.state.doc.layers && selectedId === undefined ? previous
+      : previous.filter(id => Boolean(findLayer(next.layers, id)));
+    const preferred = selectedId === undefined ? this.state.selectedId : selectedId;
+    const primary = preferred && valid.includes(preferred) ? preferred : valid.at(-1) ?? next.layers.at(-1)?.id ?? null;
+    this.commit(next, label, primary, undefined, valid.length || !primary ? valid : [primary]);
   }
 
   editLayer(id: string, label: string, update: (layer: Layer) => Layer) {

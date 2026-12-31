@@ -9,7 +9,7 @@ export interface AdjustmentField {
   max: number;
   step: number;
   initial: number;
-  format?: 'percent' | 'ev' | 'angle' | 'color' | 'toggle';
+  format?: 'percent' | 'ev' | 'angle' | 'px' | 'color' | 'toggle';
 }
 
 interface FieldGroup { label: string; fields: AdjustmentField[] }
@@ -83,6 +83,13 @@ const numeric = {
     color('dark', '阴影颜色', 0x18232d), color('middle', '中间调颜色', 0x826b81), color('light', '高光颜色', 0xfff3d7),
     percent('midpoint', '中点', .5, .01, .99),
   ] },
+  gaussianBlur: { label: '高斯模糊', fields: [field('radius', '半径', 0, 64, .1, 4, 'px')] },
+  sharpen: { label: '锐化', fields: [
+    percent('strength', '强度', .65, 0, 3), field('radius', '半径', .2, 24, .1, 1.2, 'px'), byte('threshold', '阈值', 2),
+  ] },
+  denoise: { label: '降噪', fields: [
+    percent('strength', '强度', .55, 0), field('radius', '半径', 1, 16, .5, 3, 'px'), percent('protect', '保留边缘', .65, 0),
+  ] },
 } satisfies Record<string, AdjustmentSpec>;
 
 export type NumericEffect = { type: keyof typeof numeric; values: Record<string, number> };
@@ -93,6 +100,7 @@ export const adjustmentGroups = [
   { label: '色调', types: ['light', 'brightnessContrast', 'levels', 'curves', 'exposure', 'shadowsHighlights'] },
   { label: '颜色', types: ['whiteBalance', 'hueSaturation', 'vibrance', 'colorBalance', 'blackWhite', 'photoFilter', 'channelMixer', 'selectiveColor', 'colorLookup'] },
   { label: '质感与效果', types: ['detail', 'invert', 'posterize', 'threshold', 'gradientMap'] },
+  { label: '滤镜', types: ['gaussianBlur', 'sharpen', 'denoise'] },
 ] satisfies { label: string; types: AdjustmentType[] }[];
 
 export function adjustmentSpec(type: NumericEffect['type']): AdjustmentSpec {
@@ -141,7 +149,19 @@ export function parseAdjustment(value: unknown): AdjustmentEffect {
   throw new Error('调整图层类型无效。');
 }
 
-export function detailRadius(effect: AdjustmentEffect) {
+export function isSpatialFilter(type: AdjustmentType) {
+  return type === 'gaussianBlur' || type === 'sharpen' || type === 'denoise';
+}
+
+export function gaussianSigma(effect: AdjustmentEffect) {
+  if (effect.type === 'gaussianBlur' || (effect.type === 'sharpen' && effect.values.strength)) return effect.values.radius;
+  return 0;
+}
+
+export function adjustmentRadius(effect: AdjustmentEffect) {
+  const sigma = gaussianSigma(effect);
+  if (sigma) return Math.ceil(3 * sigma) + 1;
+  if (effect.type === 'denoise' && effect.values.strength) return Math.ceil(effect.values.radius) + 1;
   if (effect.type !== 'detail') return 0;
   const { texture, clarity, microcontrast } = effect.values;
   return Math.max(texture ? 2 : 0, clarity ? 11 : 0, microcontrast ? 48 : 0);

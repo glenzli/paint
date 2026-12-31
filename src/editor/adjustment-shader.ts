@@ -3,10 +3,13 @@ import { curveResolution } from './curves';
 import { effectCodes } from './effect-uniforms';
 import { maskSampling } from './shaders';
 
+export const maxGaussianTaps = 24;
+
 export const adjustmentFragment = [
   '#version 300 es',
   ...Object.entries(effectCodes).map(([name, code]) => '#define FX_' + name + ' ' + code),
   '#define CURVE_SIZE ' + curveResolution,
+  '#define GAUSSIAN_TAPS ' + maxGaussianTaps,
   String.raw`
 precision highp float;
 precision highp int;
@@ -14,13 +17,14 @@ precision highp sampler2D;
 precision highp sampler3D;
 in vec2 uv;
 out vec4 pixel;
-uniform sampler2D image, curves;
+uniform sampler2D image, curves, blurred;
 uniform sampler3D lookup;
 uniform vec4 view, region;
 uniform vec4 p[10];
 uniform float opacity, feather;
+uniform float blurStep, blurWeights[GAUSSIAN_TAPS + 1];
 uniform bool masked;
-uniform int effect;
+uniform int effect, blurTaps;
 uniform vec3 workingLuma;
 
 ${maskSampling}
@@ -80,6 +84,42 @@ float hueWeight(float h, int band) {
 
 vec3 withLuma(vec3 c, float desired) {
   return clamp(c + desired - luma(c), 0.0, 1.0);
+}
+
+vec3 blurredColor(vec3 center) {
+  if (blurTaps == 0) return center;
+  vec4 sampleColor = texture(blurred, uv) * blurWeights[0];
+  for (int i = 1; i <= GAUSSIAN_TAPS; i++) {
+    if (i > blurTaps) break;
+    vec2 offset = vec2(0.0, blurStep * float(i));
+    sampleColor += (texture(blurred, uv + offset) + texture(blurred, uv - offset)) * blurWeights[i];
+  }
+  return sampleColor.a > .00001 ? sampleColor.rgb / sampleColor.a : center;
+}
+
+vec3 denoisedColor(vec3 center) {
+  if (p[0].x == 0.0) return center;
+  const vec2 directions[8] = vec2[8](vec2(1, 0), vec2(-1, 0), vec2(0, 1), vec2(0, -1),
+    vec2(.7071, .7071), vec2(-.7071, .7071), vec2(.7071, -.7071), vec2(-.7071, -.7071));
+  vec2 radius = p[0].y / view.zw;
+  float sigma = mix(.22, .025, p[0].z);
+  float inverseVariance = .5 / (sigma * sigma);
+  vec3 sum = center;
+  float total = 1.0;
+  for (int ring = 1; ring <= 2; ring++) {
+    float distance = .5 * float(ring);
+    float spatial = ring == 1 ? .72 : .32;
+    for (int i = 0; i < 8; i++) {
+      vec4 neighbor = texture(image, uv + directions[i] * radius * distance);
+      if (neighbor.a < .00001) continue;
+      vec3 color = neighbor.rgb / neighbor.a;
+      vec3 difference = color - center;
+      float weight = spatial * neighbor.a * exp(-dot(difference * difference, vec3(.25, .5, .25)) * inverseVariance);
+      sum += color * weight;
+      total += weight;
+    }
+  }
+  return mix(center, sum / total, p[0].x);
 }
 
 float level(float value, vec4 levels, float outputWhite) {
@@ -215,6 +255,15 @@ vec3 grade(vec3 c) {
   if (effect == FX_gradientMap) {
     return l <= p[0].w ? mix(p[0].rgb, p[1].rgb, l / p[0].w) : mix(p[1].rgb, p[2].rgb, (l - p[0].w) / (1.0 - p[0].w));
   }
+  if (effect == FX_gaussianBlur) return blurredColor(c);
+  if (effect == FX_sharpen) {
+    vec3 detail = c - blurredColor(c);
+    vec3 magnitude = abs(detail);
+    float edge = max(max(magnitude.r, magnitude.g), magnitude.b);
+    float gate = p[0].y == 0.0 ? 1.0 : smoothstep(p[0].y, p[0].y + 2.0 / 255.0, edge);
+    return c + p[0].x * gate * detail;
+  }
+  if (effect == FX_denoise) return denoisedColor(c);
   return c;
 }
 
@@ -236,3 +285,25 @@ void main() {
 }
 `,
 ].join('\n');
+
+export const gaussianFragment = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+in vec2 uv;
+out vec4 pixel;
+uniform sampler2D image;
+uniform vec2 stride;
+uniform int taps;
+uniform float weights[${maxGaussianTaps + 1}];
+
+void main() {
+  vec4 sum = texture(image, uv) * weights[0];
+  for (int i = 1; i <= ${maxGaussianTaps}; i++) {
+    if (i > taps) break;
+    vec2 d = stride * float(i);
+    sum += (texture(image, uv + d) + texture(image, uv - d)) * weights[i];
+  }
+  pixel = sum;
+}
+`;

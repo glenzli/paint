@@ -1,11 +1,17 @@
 mod contract;
+pub mod runtime;
 pub mod sketch;
 mod transport;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fs, path::Path, sync::Mutex, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::Duration,
+};
 use tauri::{AppHandle, Emitter, State};
 use tempfile::{Builder, TempDir};
 use tokio::{sync::oneshot, time::timeout};
@@ -98,15 +104,16 @@ struct Conversation {
     thread: String,
     id: String,
     model: String,
+    executable: Option<PathBuf>,
 }
 
 impl Conversation {
-    async fn start(request: &ChatRequest) -> Result<Self, String> {
+    async fn start(request: &ChatRequest, executable: Option<PathBuf>) -> Result<Self, String> {
         let directory = Builder::new()
             .prefix("paint-codex-")
             .tempdir()
             .map_err(|err| err.to_string())?;
-        let mut session = Session::connect(directory.path()).await?;
+        let mut session = Session::connect(directory.path(), executable.as_deref()).await?;
         let response = session.call("thread/start", json!({
             "cwd": directory.path(), "model": request.model, "modelProvider": "openai",
             "ephemeral": true, "sandbox": "read-only", "approvalPolicy": "never",
@@ -127,12 +134,14 @@ impl Conversation {
             thread,
             id: request.conversation_id.clone(),
             model: request.model.clone(),
+            executable,
         })
     }
 
-    fn can_continue(&mut self, request: &ChatRequest) -> bool {
+    fn can_continue(&mut self, request: &ChatRequest, executable: Option<&Path>) -> bool {
         self.id == request.conversation_id
             && self.model == request.model
+            && self.executable.as_deref() == executable
             && self.session.is_running()
     }
 
@@ -249,13 +258,14 @@ fn save_snapshot(path: &Path, value: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn codex_models() -> Result<Vec<Model>, String> {
+pub async fn codex_models(app: AppHandle) -> Result<Vec<Model>, String> {
     timeout(Duration::from_secs(30), async {
         let directory = Builder::new()
             .prefix("paint-codex-models-")
             .tempdir()
             .map_err(|err| err.to_string())?;
-        let mut server = Session::connect(directory.path()).await?;
+        let executable = runtime::executable_override(&app)?;
+        let mut server = Session::connect(directory.path(), executable.as_deref()).await?;
         let response = server
             .call("model/list", json!({"limit":100,"includeHidden":false}))
             .await?;
@@ -310,6 +320,7 @@ pub async fn codex_chat(
     {
         return Err("画布会话请求无效。".into());
     }
+    let executable = runtime::executable_override(&app)?;
     let (_permit, stopped) = jobs.begin_turn(request.request_id.clone())?;
     let mut live = jobs.conversation.lock().await;
     let mut previous = live.take();
@@ -324,13 +335,13 @@ pub async fn codex_chat(
         biased;
         _ = stopped => Err("已停止 Codex 回复。".into()),
         result = timeout(TURN_TIMEOUT, async {
-            let continued = previous.as_mut().is_some_and(|session| session.can_continue(&request));
+            let continued = previous.as_mut().is_some_and(|session| session.can_continue(&request, executable.as_deref()));
             let mut conversation = if continued {
                 previous.take().ok_or("无法续接 Codex 会话。")?
             } else {
                 progress("connecting");
                 drop(previous.take());
-                Conversation::start(&request).await?
+                Conversation::start(&request, executable).await?
             };
             progress("thinking");
             let reply = conversation.turn(&request, !continued).await?;

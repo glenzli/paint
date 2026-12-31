@@ -4,6 +4,7 @@ export const effectCodes: Record<AdjustmentType, number> = {
   tone: 0, light: 1, brightnessContrast: 2, levels: 3, curves: 4, exposure: 5, shadowsHighlights: 6,
   whiteBalance: 7, hueSaturation: 8, vibrance: 9, colorBalance: 10, blackWhite: 11, photoFilter: 12,
   channelMixer: 13, selectiveColor: 14, colorLookup: 15, detail: 16, invert: 17, posterize: 18, threshold: 19, gradientMap: 20,
+  gaussianBlur: 21, sharpen: 22, denoise: 23,
 };
 
 export function loadEffectUniforms(effect: AdjustmentEffect, output: Float32Array) {
@@ -77,6 +78,8 @@ export function loadEffectUniforms(effect: AdjustmentEffect, output: Float32Arra
       put(1, ...rgb(p.middle));
       put(2, ...rgb(p.light));
       break;
-    case 'invert': break;
+    case 'sharpen': put(0, p.strength, tone(p.threshold)); break;
+    case 'denoise': put(0, p.strength, p.radius, p.protect); break;
+    case 'invert': case 'gaussianBlur': break;
   }
 }

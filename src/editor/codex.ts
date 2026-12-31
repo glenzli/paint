@@ -6,7 +6,15 @@ import { type Mask } from './mask';
 import { captureCanvas } from './renderer';
 
 export const desktopCodex = isTauri();
+export const preferredAiModel = { model: 'gpt-6.2-sol', effort: 'medium' } as const;
 export type CodexMode = 'chat' | 'sketch';
+export interface ModelChoice { model: string; effort?: string }
+
+export interface CodexRuntime {
+  source: 'automatic' | 'custom' | 'environment';
+  executable: string | null;
+  available: boolean;
+}
 
 export interface CodexModel {
   model: string;
@@ -26,7 +34,7 @@ export interface CodexTurn {
   acceptedLayers?: string[];
 }
 
-interface Progress { requestId: string; phase: 'connecting' | 'thinking' | 'generating' }
+interface Progress { requestId: string; phase: 'connecting' | 'thinking' | 'waitingForImage' | 'generating' | 'readingImage' }
 interface Reply { reply: string; proposal: unknown }
 
 export function dataUrl(blob: Blob): Promise<string> {
@@ -62,6 +70,11 @@ export function codexModels() {
   return invoke<CodexModel[]>('codex_models');
 }
 
+export const readCodexRuntime = () => invoke<CodexRuntime>('codex_runtime');
+export const chooseCodexExecutable = () => invoke<CodexRuntime | null>('choose_codex_executable');
+export const resetCodexExecutable = () => invoke<CodexRuntime>('reset_codex_executable');
+export const onCodexRuntimeChange = (handler: () => void) => listen('paint-codex-runtime-changed', handler);
+
 export function codexProgress(handler: (progress: Progress) => void) {
   return listen<Progress>('paint-codex-progress', event => handler(event.payload));
 }
@@ -72,11 +85,12 @@ export function askCodex(request: Awaited<ReturnType<typeof codexSnapshot>> & {
   return invoke<Reply>('codex_chat', { request });
 }
 
-export function generateSketch(request: { requestId: string; model: string; message: string; sketch: string }) {
+export function generateSketch(request: { requestId: string; model: string; effort?: string; message: string; sketch: string }) {
   return invoke<ArrayBuffer>('codex_generate_sketch', { request });
 }
 
 export interface StyleImageInput { direction: string; source?: string; references: string[] }
+export interface GeneratedAssetInput { description: string; transparent: boolean }
 
 export async function generateStyle(request: StyleImageInput & { requestId: string; model: string; effort?: string }) {
   const result = await invoke<ArrayBuffer>('codex_generate_style', { request });
@@ -86,6 +100,11 @@ export async function generateStyle(request: StyleImageInput & { requestId: stri
   const recipe = new TextDecoder().decode(new Uint8Array(result, 4, recipeLength));
   const image = new Blob([new Uint8Array(result, 4 + recipeLength)], { type: 'image/png' });
   return { recipe, image };
+}
+
+export async function generateAsset(request: GeneratedAssetInput & { requestId: string; model: string; effort?: string }) {
+  const result = await invoke<ArrayBuffer>('codex_generate_asset', { request });
+  return new Blob([result], { type: 'image/png' });
 }
 
 export function stopCodex(requestId: string) {

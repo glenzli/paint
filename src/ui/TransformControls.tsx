@@ -1,6 +1,6 @@
 import { RotateCcw } from 'lucide-react';
-import { type RasterLayer } from '../editor/document';
-import { clamp, maxLayerScale, minLayerScale, placementAngle, placementScale, type Placement, withLayerAngle } from '../editor/geometry';
+import { placeRasterLayer, type RasterLayer } from '../editor/document';
+import { clamp, maxLayerScale, minLayerScale, placementAngle, placementScale, placementScaleY, type Placement, withLayerAngle, withLayerScales } from '../editor/geometry';
 import { type EditorStore } from '../editor/store';
 import { IconButton } from './Controls';
 
@@ -28,20 +28,20 @@ function TransformValue({ label, unit, value, min, max, commit }: {
 export function TransformControls({ layer, editor }: { layer: RasterLayer; editor: EditorStore }) {
   if (layer.locked || !layer.visible) return <p className="secondary">请选择一个可见、未锁定的像素图层。</p>;
   const angle = placementAngle(layer.placement);
-  const scale = placementScale(layer.placement);
+  const sx = placementScale(layer.placement), sy = placementScaleY(layer.placement);
   function place(update: (placement: Placement) => Placement) {
     editor.editLayer(layer.id, '变换图层', current => {
       if (current.kind !== 'raster' || current.locked || !current.visible) return current;
-      const placement = update(current.placement);
-      return placementScale(placement) === placementScale(current.placement) &&
-        placementAngle(placement) === placementAngle(current.placement) ? current : { ...current, placement };
+      return placeRasterLayer(current, update(current.placement));
     });
   }
   return <div className="transform-values">
-    <TransformValue label="缩放" unit="%" value={scale * 100} min={minLayerScale * 100} max={maxLayerScale * 100}
-      commit={value => place(placement => ({ ...placement, scale: clamp(value / 100, minLayerScale, maxLayerScale) }))} />
+    <TransformValue label="横向缩放" unit="%" value={sx * 100} min={minLayerScale * 100} max={maxLayerScale * 100}
+      commit={value => place(placement => withLayerScales(placement, clamp(value / 100, minLayerScale, maxLayerScale), placementScaleY(placement)))} />
+    <TransformValue label="纵向缩放" unit="%" value={sy * 100} min={minLayerScale * 100} max={maxLayerScale * 100}
+      commit={value => place(placement => withLayerScales(placement, placementScale(placement), clamp(value / 100, minLayerScale, maxLayerScale)))} />
     <TransformValue label="旋转" unit="°" value={angle} commit={value => place(placement => withLayerAngle(placement, value))} />
-    <IconButton icon={RotateCcw} label="重置缩放与角度" disabled={angle === 0 && scale === 1}
-      onClick={() => place(placement => withLayerAngle({ ...placement, scale: undefined }, 0))} />
+    <IconButton icon={RotateCcw} label="重置缩放、旋转和透视" disabled={angle === 0 && sx === 1 && sy === 1 && !layer.placement.perspective}
+      onClick={() => place(placement => withLayerAngle(withLayerScales({ ...placement, perspective: undefined }, 1, 1), 0))} />
   </div>;
 }

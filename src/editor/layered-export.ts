@@ -1,6 +1,6 @@
 import { type BlendMode } from './blend';
 import { type GroupLayer, type Layer, type RasterLayer, type TextLayer } from './document';
-import { bounds, corners, intersection, pixelRect, toWorld, type Rect } from './geometry';
+import { advancedPlacement, bounds, corners, intersection, pixelRect, placedBounds, type Rect } from './geometry';
 import { type Mask } from './mask';
 import { type ImageSource } from './raster';
 import { textBounds } from './text';
@@ -23,15 +23,15 @@ function affectsBackdrop(layer: Layer, format: ExchangeFormat): boolean {
 
 function rasterBounds(layer: RasterLayer) {
   const { surface, placement } = layer;
-  const tiles = surface.source ? null : [...surface.edits.values()].flatMap(tile => corners(tile.rect));
+  const tiles = surface.hasSource ? null : [...surface.edits.values()].flatMap(tile => corners(tile.rect));
   if (tiles && !tiles.length) return null;
-  return bounds(corners(tiles ? bounds(tiles) : surface.bounds).map(point => toWorld(point, placement, surface)));
+  return placedBounds(tiles ? bounds(tiles) : surface.bounds, placement, surface);
 }
 
 function originalImage(layer: RasterLayer, format: ExchangeFormat) {
   const { placement, surface } = layer;
   return surface.source && (format === 'photoshop' || surface.source.kind === 'srgb') && !surface.edits.size && !layer.mask
-    && !layer.clipped?.some(visible) && !placement.turn
+    && !layer.clipped?.some(visible) && !placement.turn && !advancedPlacement(placement)
     && !placement.angle && !placement.flipX && !placement.flipY && (placement.scale ?? 1) === 1
     && Number.isInteger(placement.x) && Number.isInteger(placement.y) ? surface.source : undefined;
 }

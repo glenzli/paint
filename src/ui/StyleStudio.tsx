@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { ArrowLeftRight, ImagePlus, Palette, RefreshCw, Trash2, WandSparkles, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowLeftRight, ImagePlus, Layers3, RefreshCw, Trash2, WandSparkles, X } from 'lucide-react';
 import { desktopCodex } from '../editor/codex';
 import { type Rect } from '../editor/geometry';
 import { builtinStyles, MAX_STYLE_REFERENCES, MAX_STYLE_TRIALS, styleImage, styleStrengths,
@@ -130,36 +130,58 @@ function FitPanel({ studio, canGenerate, saveAndApply }: { studio: Studio; canGe
   </>;
 }
 
-const defaultOptions: StyleTransferOptions = { strength: 'balanced', preserveLines: true, preserveColors: false, note: '' };
+const defaultOptions: Omit<StyleTransferOptions, 'preserveLines'> = { strength: 'balanced', preserveColors: false, note: '' };
+const categories = ['全部', '中国画', '绘画媒材', '动画与漫画', '抽象与设计', '我的画风'];
 
 interface Props {
   codex: ReturnType<typeof useCodex>;
   studio: Studio;
   selection: Rect | null;
+  documentName?: string;
   busy: boolean;
-  proposalPanel: ReactNode;
-  transfer: (profile: StyleProfile, options: StyleTransferOptions) => Promise<void>;
+  transfer: (profile: StyleProfile, options: StyleTransferOptions) => Promise<string>;
+  review: (plan: string) => void;
+  remotePhase?: string;
+  stopTransfer: () => void;
 }
 
-export function StyleStudio({ codex, studio, selection, busy, proposalPanel, transfer }: Props) {
+function ProfileCard({ profile, selected, choose }: { profile: StyleProfile; selected: boolean; choose: () => void }) {
+  const preview = profile.preview;
+  return <button className="style-card" type="button" aria-pressed={selected} onClick={choose} title={profile.material ?? profile.name}>
+    <span className="style-card-image" aria-hidden="true" style={preview && {
+      backgroundImage: `url(${preview.url})`, backgroundPosition: `${preview.column * 50}% ${preview.row * 50}%`,
+    }}>
+      {!preview && profile.sample && <StyleImage image={profile.sample} alt="" />}
+    </span>
+    <strong>{profile.name}</strong>
+  </button>;
+}
+
+export function StyleStudio({ codex, studio, selection, documentName, busy, transfer, review, remotePhase, stopTransfer }: Props) {
   const [mode, setMode] = useState<'apply' | 'fit'>('apply');
-  const [profileId, setProfileId] = useState(builtinStyles[0].id);
+  const [profileId, setProfileId] = useState('watercolor');
+  const [category, setCategory] = useState('全部');
   const [removeId, setRemoveId] = useState('');
-  const [options, setOptions] = useState(defaultOptions);
+  const [settings, setSettings] = useState(defaultOptions);
+  const [preserveLines, setPreserveLines] = useState<Record<string, boolean>>({});
   const [running, setRunning] = useState(false);
   const [failure, setFailure] = useState('');
-  const review = useRef<HTMLDivElement>(null);
+  const [planId, setPlanId] = useState('');
   const profile = studio.profiles.find(item => item.id === profileId) ?? builtinStyles.find(item => item.id === profileId) ?? builtinStyles[0];
-  const canGenerate = !busy && !running && !codex.phase && codex.connection === 'ready' && Boolean(codex.model);
+  const options: StyleTransferOptions = { ...settings, preserveLines: preserveLines[profile.id] ?? profile.preserveLinesByDefault ?? true };
+  const profiles = [...builtinStyles, ...studio.profiles];
+  const shown = category === '全部' ? profiles : profiles.filter(item => (item.category ?? '我的画风') === category);
+  const canGenerate = !running && !codex.phase && codex.connection === 'ready' && Boolean(codex.model);
+  const phase = codex.phase || (running ? remotePhase || '正在准备画风候选…' : '');
   const custom = studio.profiles.some(item => item.id === profile.id);
 
   async function apply() {
-    if (!canGenerate) return;
+    if (!canGenerate || busy) return;
     setRunning(true);
     setFailure('');
+    setPlanId('');
     try {
-      await transfer(profile, options);
-      requestAnimationFrame(() => review.current?.scrollIntoView({ block: 'nearest' }));
+      setPlanId(await transfer(profile, options));
     } catch (error) {
       setFailure(error instanceof Error ? error.message : String(error));
     } finally {
@@ -168,48 +190,62 @@ export function StyleStudio({ codex, studio, selection, busy, proposalPanel, tra
   }
 
   return <section className="style-studio" aria-label="画风工作室">
-    <header className="codex-heading"><h2><Palette size={16} />画风</h2><CodexModelMenu codex={codex} /></header>
-    <div className="style-modes" role="group" aria-label="画风操作">
-      <button className="button" type="button" aria-pressed={mode === 'apply'} onClick={() => setMode('apply')}>转画风</button>
-      <button className="button" type="button" aria-pressed={mode === 'fit'} onClick={() => setMode('fit')}>拟合画风</button>
-    </div>
-    <div className="style-content">
-      {!desktopCodex ? <p className="codex-empty">在 Paint 桌面版使用 Codex 生成画风候选。</p>
-        : codex.connection === 'unavailable' ? <div className="codex-empty codex-retry"><p role="status">{codex.connectionError}</p>
-          <Action icon={RefreshCw} onClick={() => void codex.connect()}>重新连接</Action></div>
-          : codex.connection !== 'ready' && <p className="codex-empty" role="status">正在连接本机 Codex…</p>}
-      {studio.status === 'failed' && <div className="codex-empty codex-retry"><p role="status">{studio.error}</p><Action onClick={studio.retry}>重载画风库</Action></div>}
-      {mode === 'fit' ? <FitPanel studio={studio} canGenerate={canGenerate} saveAndApply={saved => {
+    <header className="style-header">
+      <div className="style-modes" role="group" aria-label="画风操作">
+        <button className="button" type="button" aria-pressed={mode === 'apply'} onClick={() => setMode('apply')}>转画风</button>
+        <button className="button" type="button" aria-pressed={mode === 'fit'} onClick={() => setMode('fit')}>拟合画风</button>
+      </div>
+      <CodexModelMenu codex={codex} />
+    </header>
+    {!desktopCodex ? <p className="style-notice secondary">在 Paint 桌面版生成画风候选。</p>
+      : codex.connection === 'unavailable' ? <div className="style-notice inline-actions"><p role="status">{codex.connectionError}</p>
+        <Action icon={RefreshCw} onClick={() => void codex.connect()}>重新连接</Action></div>
+        : codex.connection !== 'ready' && <p className="style-notice secondary" role="status">正在连接本机执行器…</p>}
+    {studio.status === 'failed' && <div className="style-notice inline-actions"><p role="status">{studio.error}</p><Action onClick={studio.retry}>重载画风库</Action></div>}
+    {mode === 'fit' ? <div className="style-fit-layout"><FitPanel studio={studio} canGenerate={canGenerate && !remotePhase} saveAndApply={saved => {
         setProfileId(saved.id);
+        setCategory('我的画风');
         setMode('apply');
-      }} /> : <>
-        <section className="inspector-block style-apply">
-          <label>画风预设<select value={profile.id} onChange={event => { setProfileId(event.currentTarget.value); setRemoveId(''); }}>
-            <optgroup label="内置画风">{builtinStyles.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</optgroup>
-            {studio.profiles.length > 0 && <optgroup label="我的画风">{studio.profiles.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</optgroup>}
-          </select></label>
-          {profile.sample && <figure className="style-profile-sample"><StyleImage image={profile.sample} alt={`${profile.name}的已选样张`} /></figure>}
+      }} /></div> : <div className="style-apply-layout">
+        <section className="style-library" aria-label="画风库">
+          <div className="style-categories" role="group" aria-label="画风分类">
+            {categories.map(item => <button className="button" key={item} type="button" aria-pressed={category === item} onClick={() => setCategory(item)}>{item}</button>)}
+          </div>
+          {shown.length > 0 ? <div className="style-gallery">
+            {shown.map(item => <ProfileCard key={item.id} profile={item} selected={profile.id === item.id} choose={() => {
+              setProfileId(item.id);
+              setRemoveId('');
+            }} />)}
+          </div> : <div className="style-notice"><Action onClick={() => setMode('fit')}>拟合第一套画风</Action></div>}
+        </section>
+        <section className="inspector-block style-apply" aria-label="转画风参数">
+          <div className="style-selected"><h2>{profile.name}</h2>{profile.material && <p className="secondary">{profile.material}</p>}</div>
           {custom && (removeId === profile.id ? <div className="inline-actions">
             <Action onClick={() => void studio.remove(profile.id).then(() => setRemoveId(''))} disabled={studio.working}>确认移除画风</Action>
             <Action onClick={() => setRemoveId('')}>取消</Action>
           </div> : <Action icon={Trash2} onClick={() => setRemoveId(profile.id)} disabled={studio.working}>移除画风</Action>)}
-          <label>画风强度<select value={options.strength} onChange={event => setOptions({ ...options, strength: event.currentTarget.value as StyleStrength })}>
+          <label>画风强度<select value={options.strength} onChange={event => setSettings({ ...settings, strength: event.currentTarget.value as StyleStrength })}>
             {Object.entries(styleStrengths).map(([key, value]) => <option key={key} value={key}>{value.label}</option>)}
           </select></label>
           <label className="style-check"><input type="checkbox" checked={options.preserveLines}
-            onChange={event => setOptions({ ...options, preserveLines: event.currentTarget.checked })} />保留手绘线条与细节</label>
+            onChange={event => setPreserveLines({ ...preserveLines, [profile.id]: event.currentTarget.checked })} />保留手绘线条与细节</label>
+          {profile.preserveLinesByDefault === false && !options.preserveLines &&
+            <p className="secondary">允许夸张表情和角色比例，保留角色辨识度、动作和构图。</p>}
           <label className="style-check"><input type="checkbox" checked={options.preserveColors}
-            onChange={event => setOptions({ ...options, preserveColors: event.currentTarget.checked })} />保留主体原色</label>
+            onChange={event => setSettings({ ...settings, preserveColors: event.currentTarget.checked })} />保留主体原色</label>
           <label>本次要求<textarea rows={2} maxLength={900} value={options.note} placeholder="可选，例如只改变羽毛的笔触"
-            onChange={event => setOptions({ ...options, note: event.currentTarget.value })} /></label>
-          <div className="style-target secondary">{selection ? `当前选区 · ${Math.round(selection.width)} × ${Math.round(selection.height)} px` : '整幅画布'}</div>
-          <Action primary icon={WandSparkles} onClick={() => void apply()} disabled={!canGenerate}>生成画风候选</Action>
+            onChange={event => setSettings({ ...settings, note: event.currentTarget.value })} /></label>
+          <dl className="style-target">
+            {documentName && <div><dt>画布</dt><dd title={documentName}>{documentName}</dd></div>}
+            <div><dt>范围</dt><dd>{selection ? `选区 · ${Math.round(selection.width)} × ${Math.round(selection.height)} px` : '整幅画布'}</dd></div>
+            <div><dt>输出</dt><dd>采纳后新建顶层图层</dd></div>
+          </dl>
+          <Action primary icon={WandSparkles} onClick={() => void apply()} disabled={!canGenerate || busy}>生成画风候选</Action>
+          {planId && <Action icon={Layers3} onClick={() => review(planId)}>回到画布预览</Action>}
           {failure && <p className="codex-error" role="status">{failure}</p>}
         </section>
-        <div className="style-proposals" ref={review}>{proposalPanel}</div>
-      </>}
-      {studio.status !== 'failed' && studio.error && <p role="status" className="style-error codex-error">{studio.error}</p>}
-    </div>
-    {codex.phase && <footer className="style-progress"><span role="status">{codex.phase}</span><Action onClick={codex.stop}>停止</Action></footer>}
+      </div>}
+    {studio.status !== 'failed' && studio.error && <p role="status" className="style-notice codex-error">{studio.error}</p>}
+    {phase && <footer className="style-progress"><span role="status">{phase}</span><Action onClick={running ? stopTransfer : codex.stop}>停止</Action></footer>}
   </section>;
 }

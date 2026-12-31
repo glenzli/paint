@@ -1,26 +1,32 @@
-use std::{fs, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::{ipc::Response, AppHandle, Emitter, State};
+use tauri::{ipc::Response, Emitter, Manager, State, WebviewWindow};
 use tempfile::Builder;
 use tokio::time::timeout;
 
-use super::{save_snapshot, turn_id, valid_snapshot, CodexSessions, Session};
+use super::{
+    runtime::executable_override, save_snapshot, turn_id, valid_snapshot, CodexSessions, Session,
+};
 use crate::local_repair::png_dimensions;
 
 const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 const SKETCH_INSTRUCTIONS: &str = "Render the supplied Paint sketch. Follow the user's visual direction and use the source composition and aspect ratio unless they ask for a change.";
-const STYLE_INSTRUCTIONS: &str = "Transfer the requested visual style to the supplied source canvas. The source controls framing, camera, spatial layout, negative space, identity, pose, action, lettering, and defining details. Style references supply only medium, mark making, edges, forms, palette, light, and texture. Never add subjects, framing, symbols, or markings from the style references. Match the source aspect ratio. For a selection, render the supplied crop at the same placement. Keep surrounding composition intact and do not depict its selection boundary.";
-const FIT_INSTRUCTIONS: &str = "Generate an independent style sample in landscape 4:3. Use the same probe scene on every round: a blue ceramic cup at left, one orange on a folded cloth at right, and a small leafy stem behind, on a tabletop with soft daylight from upper left and simple negative space. Preserve the objects, placement, and viewpoint across rounds. Use the supplied references for medium, lines, values, color relationships, and surface treatment only. Do not borrow their depicted objects or composition. After generating, reply with 'STYLE RECIPE:' followed by a short reusable Chinese description of the medium, line and shape treatment, palette, light, and texture. Omit subjects and composition from that description.";
+const STYLE_INSTRUCTIONS: &str = "Transfer the requested visual style to the supplied source canvas. The source controls framing, camera, spatial layout, negative space, subject identity, overall pose, action, and lettering. Follow the chosen style's written rules when interpreting local contours, proportions, gestures, and expressions. Keep exact contours where explicitly requested. Use the style references for treatment only. Never add subjects, framing, symbols, or markings from the style references. Match the source aspect ratio. For a selection, render the supplied crop at the same placement. Keep surrounding composition intact and do not depict its selection boundary.";
+const FIT_INSTRUCTIONS: &str = "Generate an independent style sample in landscape 4:3. Use the same probe scene on every round: a blue ceramic cup at left, one orange on a folded cloth at right, and a small leafy stem behind, on a tabletop with soft daylight from upper left and simple negative space. Preserve the objects, placement, and viewpoint across rounds. Use the supplied references for medium, lines, values, color relationships, and surface treatment only. Do not borrow their depicted objects or composition. After generating, reply with 'STYLE RECIPE:' followed by a short reusable Chinese description of the medium, line and shape treatment, palette, light, and texture. When the style calls for abstraction or caricature, include concrete rules for changing contours, proportions, or expressions. Omit subjects and composition from that description.";
+
+const CUTOUT_INSTRUCTIONS: &str = "Create one independent, ready-to-place graphic asset from the user's description. Call the image tool with transparent_background true and produce PNG with real alpha. Show the entire requested subject, with generous clear margins on all sides. Do not draw a background, a checkerboard, a floor, framing, or cast shadows. If true transparency is unavailable, use an exactly solid #FF00FF background to make it removable. Do not imitate a transparent background. Add lettering only when requested.";
+const ASSET_INSTRUCTIONS: &str = "Generate one independent image asset from the user's description. Follow the requested medium, composition, aspect ratio and subject. Fill the image with the specified background or texture when appropriate. Call the image tool with transparent_background false. Add lettering only when requested.";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SketchRequest {
     request_id: String,
     model: String,
+    effort: Option<String>,
     message: String,
     sketch: String,
 }
@@ -36,6 +42,16 @@ pub struct StyleRequest {
     references: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedAssetRequest {
+    request_id: String,
+    model: String,
+    effort: Option<String>,
+    description: String,
+    transparent: bool,
+}
+
 struct ImageTurn<'a> {
     model: &'a str,
     effort: Option<&'a str>,
@@ -49,6 +65,28 @@ struct ImageTurn<'a> {
 struct GeneratedImage {
     bytes: Vec<u8>,
     recipe: String,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum ImagePhase {
+    Preparing,
+    Connecting,
+    WaitingForImage,
+    Generating,
+    ReadingImage,
+}
+
+impl ImagePhase {
+    fn timeout_message(self) -> &'static str {
+        match self {
+            Self::Preparing => "准备图片输入时超时。",
+            Self::Connecting => "连接本机执行器时超时。",
+            Self::WaitingForImage => "等待执行器启动图片工具时超时。",
+            Self::Generating => "图片工具已启动，等待出图时超时。",
+            Self::ReadingImage => "图片工具已出图，读取生成结果时超时。",
+        }
+    }
 }
 
 fn validate_png(encoded: &str) -> Result<Vec<u8>, String> {
@@ -90,7 +128,8 @@ fn references_match(item: &Value, expected: &mut [String]) -> bool {
 
 async fn generate(
     request: ImageTurn<'_>,
-    progress: impl Fn(&str),
+    executable: Option<&Path>,
+    mut progress: impl FnMut(ImagePhase),
 ) -> Result<GeneratedImage, String> {
     let directory = Builder::new()
         .prefix("paint-image-")
@@ -134,8 +173,8 @@ async fn generate(
         request.instructions, request.direction
     );
     input.insert(0, json!({"type":"text","text":message,"text_elements":[]}));
-    progress("connecting");
-    let mut server = Session::connect_for_image(directory.path()).await?;
+    progress(ImagePhase::Connecting);
+    let mut server = Session::connect_for_image(directory.path(), executable).await?;
     let capabilities = server
         .call("modelProvider/capabilities/read", json!({}))
         .await?;
@@ -152,7 +191,7 @@ async fn generate(
         .as_str()
         .ok_or("Codex 未返回生成会话。")?
         .to_owned();
-    progress("generating");
+    progress(ImagePhase::WaitingForImage);
     let id = server
         .request(
             "turn/start",
@@ -186,6 +225,9 @@ async fn generate(
             {
                 let item = &data["item"];
                 match item["type"].as_str() {
+                    Some("imageGeneration") if event["method"] == "item/started" => {
+                        progress(ImagePhase::Generating);
+                    }
                     Some("imageGeneration")
                         if event["method"] == "item/completed" && item["status"] == "completed" =>
                     {
@@ -193,6 +235,7 @@ async fn generate(
                             return Err("Codex 未确认使用这次提交的全部参考图。请重试。".into());
                         }
                         image = Some(item.clone());
+                        progress(ImagePhase::ReadingImage);
                     }
                     Some("agentMessage") if request.fit && event["method"] == "item/completed" => {
                         if let Some((_, summary)) = item["text"]
@@ -252,23 +295,26 @@ async fn generate(
 async fn run_image_turn(
     request_id: &str,
     turn: ImageTurn<'_>,
-    app: &AppHandle,
+    window: &WebviewWindow,
     jobs: &CodexSessions,
 ) -> Result<GeneratedImage, String> {
+    let executable = executable_override(window.app_handle())?;
     let (_permit, stopped) = jobs.begin_turn(request_id.to_owned())?;
-    let progress = |phase: &str| {
-        let _ = app.emit_to(
-            "main",
+    let mut phase = ImagePhase::Preparing;
+    let progress = |next: ImagePhase| {
+        phase = next;
+        let _ = window.emit_to(
+            window.label(),
             "paint-codex-progress",
-            json!({"requestId":request_id,"phase":phase}),
+            json!({"requestId":request_id,"phase":next}),
         );
     };
-    tokio::select! {
+    let result = tokio::select! {
         biased;
-        _ = stopped => Err("已停止图片生成。".into()),
-        result = timeout(Duration::from_secs(300), generate(turn, progress)) =>
-            result.unwrap_or_else(|_| Err("图片生成超时。".into())),
-    }
+        _ = stopped => return Err("已停止图片生成。".into()),
+        result = timeout(Duration::from_secs(300), generate(turn, executable.as_deref(), progress)) => result,
+    };
+    result.unwrap_or_else(|_| Err(phase.timeout_message().into()))
 }
 
 fn valid_turn(request_id: &str, model: &str, direction: &str) -> bool {
@@ -280,34 +326,44 @@ fn valid_turn(request_id: &str, model: &str, direction: &str) -> bool {
         && direction.len() <= 32_000
 }
 
+fn valid_effort(effort: Option<&str>) -> bool {
+    effort.is_none_or(|effort| {
+        matches!(
+            effort,
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+        )
+    })
+}
+
 #[tauri::command]
 pub async fn codex_generate_sketch(
     request: SketchRequest,
-    app: AppHandle,
+    window: WebviewWindow,
     jobs: State<'_, CodexSessions>,
 ) -> Result<Response, String> {
     if !valid_turn(&request.request_id, &request.model, &request.message)
         || !valid_snapshot(&request.sketch)
+        || !valid_effort(request.effort.as_deref())
     {
         return Err("草图生成请求无效。".into());
     }
     let turn = ImageTurn {
         model: &request.model,
-        effort: None,
+        effort: request.effort.as_deref(),
         direction: &request.message,
         source: Some(&request.sketch),
         references: &[],
         instructions: SKETCH_INSTRUCTIONS,
         fit: false,
     };
-    let result = run_image_turn(&request.request_id, turn, &app, &jobs).await?;
+    let result = run_image_turn(&request.request_id, turn, &window, &jobs).await?;
     Ok(Response::new(result.bytes))
 }
 
 #[tauri::command]
 pub async fn codex_generate_style(
     request: StyleRequest,
-    app: AppHandle,
+    window: WebviewWindow,
     jobs: State<'_, CodexSessions>,
 ) -> Result<Response, String> {
     if !valid_turn(&request.request_id, &request.model, &request.direction)
@@ -320,12 +376,7 @@ pub async fn codex_generate_style(
             .references
             .iter()
             .any(|reference| !valid_snapshot(reference))
-        || request.effort.as_deref().is_some_and(|effort| {
-            !matches!(
-                effort,
-                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-            )
-        })
+        || !valid_effort(request.effort.as_deref())
     {
         return Err("画风生成请求无效。".into());
     }
@@ -343,13 +394,42 @@ pub async fn codex_generate_style(
         },
         fit,
     };
-    let result = run_image_turn(&request.request_id, turn, &app, &jobs).await?;
+    let result = run_image_turn(&request.request_id, turn, &window, &jobs).await?;
     // Keep the full image binary across IPC. Only the small reusable recipe uses text encoding.
     let mut payload = Vec::with_capacity(4 + result.recipe.len() + result.bytes.len());
     payload.extend_from_slice(&(result.recipe.len() as u32).to_be_bytes());
     payload.extend_from_slice(result.recipe.as_bytes());
     payload.extend_from_slice(&result.bytes);
     Ok(Response::new(payload))
+}
+
+#[tauri::command]
+pub async fn codex_generate_asset(
+    request: GeneratedAssetRequest,
+    window: WebviewWindow,
+    jobs: State<'_, CodexSessions>,
+) -> Result<Response, String> {
+    if !valid_turn(&request.request_id, &request.model, &request.description)
+        || request.description.chars().count() > 800
+        || !valid_effort(request.effort.as_deref())
+    {
+        return Err("素材生成请求无效。".into());
+    }
+    let turn = ImageTurn {
+        model: &request.model,
+        effort: request.effort.as_deref(),
+        direction: &request.description,
+        source: None,
+        references: &[],
+        instructions: if request.transparent {
+            CUTOUT_INSTRUCTIONS
+        } else {
+            ASSET_INSTRUCTIONS
+        },
+        fit: false,
+    };
+    let result = run_image_turn(&request.request_id, turn, &window, &jobs).await?;
+    Ok(Response::new(result.bytes))
 }
 
 #[cfg(test)]

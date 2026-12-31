@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { type BrushPreferences } from '../editor/brush-library';
-import { askCodex, codexModels, codexProgress, codexSnapshot, desktopCodex, forgetCodex, generateSketch, generateStyle, stopCodex,
-  type CodexMode, type CodexModel, type CodexTurn, type StyleImageInput } from '../editor/codex';
+import { askCodex, codexModels, codexProgress, codexSnapshot, desktopCodex, forgetCodex, generateAsset, generateSketch, generateStyle,
+  onCodexRuntimeChange, preferredAiModel, stopCodex, type ModelChoice,
+  type CodexMode, type CodexModel, type CodexTurn, type GeneratedAssetInput, type StyleImageInput } from '../editor/codex';
 import { persistCodexHistory, restoreCodexHistory } from '../editor/codex-history';
 import { newId, type PaintDocument } from '../editor/document';
 import { clipMask, type Mask } from '../editor/mask';
@@ -10,15 +11,30 @@ import { appliesTo, buildProposal, buildSketchProposal, type Proposal } from '..
 import { type EditorSnapshot } from '../editor/store';
 
 type Connection = 'idle' | 'checking' | 'ready' | 'unavailable';
-interface Active { id: string; conversation: string; sent: boolean; stopped: boolean; style?: 'trial' | 'transfer' }
+type ImageMode = 'trial' | 'transfer' | 'asset' | 'layer';
+interface Active { id: string; conversation: string; sent: boolean; stopped: boolean; image?: ImageMode }
 interface Transcript { documentId: string; turns: CodexTurn[] }
 type ReceiveProposal = (proposal: Proposal, turnId: string) => void;
-type ModelChoice = { model: string; effort?: string };
-const modelPreference = 'paint-codex-model';
+const modelPreference = 'paint-ai-model-choice';
 const emptyTurns: CodexTurn[] = [];
+const progressLabels = {
+  connecting: '正在连接本机执行器…',
+  thinking: 'AI 正在查看画布…',
+  waitingForImage: '正在等待执行器启动图片工具…',
+  readingImage: '已出图，正在读取生成结果…',
+};
+const imageLabels = {
+  trial: { preparing: '正在准备画风参考…', generating: 'AI 正在试画…', reading: '正在准备样张预览…', reply: '已生成样张。' },
+  transfer: { preparing: '正在准备画风参考…', generating: 'AI 正在转换画风…', reading: '正在载入画风候选…', reply: '已生成一张独立的画风候选。' },
+  asset: { preparing: '正在准备素材生成…', generating: 'AI 正在生成素材…', reading: '正在处理素材背景…', reply: '已生成素材，可先在画布试摆。' },
+  layer: { preparing: '正在读取生成来源…', generating: 'AI 正在生成图层…', reading: '正在载入图层候选…', reply: '已生成图层候选，可在画布预览。' },
+};
+type GeneratedImage = Awaited<ReturnType<typeof generateStyle>>;
+type CompleteImage<T> = (image: GeneratedImage, id: string, check: () => void) => Promise<T>;
+type SketchInput = { message: string; sketch: string };
 
-function loadTranscript(doc: PaintDocument): Transcript {
-  return { documentId: doc.id, turns: desktopCodex ? restoreCodexHistory(doc) : [] };
+function loadTranscript(doc: PaintDocument, history: boolean): Transcript {
+  return { documentId: doc.id, turns: desktopCodex && history ? restoreCodexHistory(doc) : [] };
 }
 
 function storedChoice(): ModelChoice | null {
@@ -34,21 +50,30 @@ function optionsFor(model: CodexModel | undefined) {
   return model?.supportedReasoningEfforts.map(item => item.reasoningEffort) ?? [];
 }
 
+function defaultEffortFor(option: CodexModel | undefined) {
+  const supported = optionsFor(option);
+  if (option?.model === preferredAiModel.model && supported.includes(preferredAiModel.effort)) return preferredAiModel.effort;
+  return supported.find(value => value === option?.defaultReasoningEffort) ?? supported[0];
+}
+
 function reason(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveProposal) {
+export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveProposal, history = true) {
   const [connection, setConnection] = useState<Connection>(desktopCodex ? 'idle' : 'unavailable');
   const [connectionError, setConnectionError] = useState('');
   const [models, setModels] = useState<CodexModel[]>([]);
   const [choice, setChoice] = useState(storedChoice);
-  const option = models.find(candidate => candidate.model === choice?.model) ?? models.find(candidate => candidate.isDefault) ?? models[0];
+  const option = models.find(candidate => candidate.model === choice?.model)
+    ?? models.find(candidate => candidate.model === preferredAiModel.model)
+    ?? models.find(candidate => candidate.isDefault && !candidate.model.includes('astra'))
+    ?? models.find(candidate => !candidate.model.includes('astra'));
   const model = option?.model ?? '';
   const efforts = optionsFor(option);
-  const defaultEffort = option?.defaultReasoningEffort ?? efforts[0];
+  const defaultEffort = defaultEffortFor(option);
   const effort = choice?.model === model && choice.effort && efforts.includes(choice.effort) ? choice.effort : defaultEffort;
-  const [transcript, setTranscript] = useState(() => loadTranscript(doc));
+  const [transcript, setTranscript] = useState(() => loadTranscript(doc, history));
   const [historyError, setHistoryError] = useState(false);
   const turns = transcript.documentId === doc.id ? transcript.turns : emptyTurns;
   const [draft, setDraft] = useState('');
@@ -57,20 +82,23 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
   const documentId = useRef(doc.id);
   const conversation = useRef(conversationId);
   const active = useRef<Active | null>(null);
+  const connectionSequence = useRef(0);
   const latest = useRef({ doc, receive });
   latest.current = { doc, receive };
 
   const connect = useCallback(async () => {
     if (!desktopCodex) return;
+    const sequence = ++connectionSequence.current;
     setConnection('checking');
     setConnectionError('');
     try {
       const available = await codexModels();
-      const preferred = available.find(candidate => candidate.isDefault) ?? available[0];
-      if (!preferred) throw new Error('当前 Codex 账号没有可用的图片模型。');
+      if (sequence !== connectionSequence.current) return;
+      if (!available.length) throw new Error('当前执行器没有可用的模型。');
       setModels(available);
       setConnection('ready');
     } catch (error) {
+      if (sequence !== connectionSequence.current) return;
       setConnectionError(reason(error));
       setConnection('unavailable');
     }
@@ -81,17 +109,25 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
   }, [connect, connection, enabled]);
 
   useEffect(() => {
-    if (model) localStorage.setItem(modelPreference, JSON.stringify({ model, effort }));
-  }, [model, effort]);
+    const refreshChoice = (event: StorageEvent) => { if (event.key === modelPreference) setChoice(storedChoice()); };
+    window.addEventListener('storage', refreshChoice);
+    if (!desktopCodex) return () => window.removeEventListener('storage', refreshChoice);
+    const unsubscribe = onCodexRuntimeChange(() => void connect());
+    return () => {
+      window.removeEventListener('storage', refreshChoice);
+      void unsubscribe.then(remove => remove()).catch(() => undefined);
+    };
+  }, [connect]);
 
   useEffect(() => {
     if (!desktopCodex) return;
     const unsubscribe = codexProgress(progress => {
       const job = active.current;
       if (job?.id !== progress.requestId || job.stopped) return;
-      setPhase(progress.phase === 'connecting' ? '正在连接本机 Codex…'
-        : progress.phase === 'generating' ? (job.style === 'trial' ? 'Codex 正在试画…'
-          : job.style === 'transfer' ? 'Codex 正在转换画风…' : 'Codex 正在参照草图生成…') : 'Codex 正在查看画布…');
+      const label = progress.phase === 'generating'
+        ? (job.image ? imageLabels[job.image].generating : 'AI 正在参照草图生成…')
+        : progressLabels[progress.phase];
+      setPhase(label);
     });
     return () => { void unsubscribe.then(remove => remove()).catch(() => undefined); };
   }, []);
@@ -106,8 +142,8 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
     setConversationId(next);
     setDraft('');
     setPhase('');
-    if (desktopCodex) void forgetCodex(previousConversation).catch(() => undefined);
-  }, []);
+    if (desktopCodex && history) void forgetCodex(previousConversation).catch(() => undefined);
+  }, [history]);
 
   const reset = useCallback(() => {
     restart();
@@ -118,43 +154,53 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
     if (documentId.current === doc.id) return;
     documentId.current = doc.id;
     restart();
-    setTranscript(loadTranscript(doc));
+    setTranscript(loadTranscript(doc, history));
     setHistoryError(false);
-  }, [doc.id, doc.projectId, restart]);
+  }, [doc.id, doc.projectId, history, restart]);
 
   useEffect(() => {
-    if (desktopCodex && transcript.documentId === doc.id) {
+    if (desktopCodex && history && transcript.documentId === doc.id) {
       setHistoryError(!persistCodexHistory(doc.projectId, transcript.turns));
     }
-  }, [doc.id, doc.projectId, transcript]);
+  }, [doc.id, doc.projectId, history, transcript]);
 
   function changeTurns(update: (previous: CodexTurn[]) => CodexTurn[]) {
     setTranscript(previous => previous.documentId === doc.id ? { ...previous, turns: update(previous.turns) } : previous);
   }
 
-  async function drawStyle<T>(prepare: () => Promise<StyleImageInput>,
-    complete: (image: Awaited<ReturnType<typeof generateStyle>>, id: string, check: () => void) => Promise<T>,
-    log?: Pick<CodexTurn, 'user' | 'scope'>) {
-    if (!desktopCodex || connection !== 'ready' || !model || active.current) throw new Error('请先连接 Codex，或等待本轮完成。');
+  async function drawImage<T>(mode: ImageMode, prepare: () => Promise<StyleImageInput | GeneratedAssetInput | SketchInput>, complete: CompleteImage<T>,
+    log?: Pick<CodexTurn, 'user' | 'scope'>, requested?: ModelChoice) {
+    const selected = requested ? models.find(item => item.model === requested.model) : option;
+    if (!desktopCodex || connection !== 'ready' || !selected || active.current) throw new Error('请先连接 AI、选择模型，或等待本轮完成。');
+    const requestedEffort = requested ? requested.effort : effort;
+    const selectedEffort = requestedEffort && optionsFor(selected).includes(requestedEffort)
+      ? requestedEffort : defaultEffortFor(selected);
     const current: Active = { id: newId(), conversation: conversation.current, sent: false, stopped: false,
-      style: log ? 'transfer' : 'trial' };
+      image: mode };
     active.current = current;
-    setPhase('正在准备画风参考…');
+    setPhase(imageLabels[mode].preparing);
     if (log) changeTurns(previous => [...previous.slice(-79), { id: current.id, ...log }]);
     const update = (patch: Partial<CodexTurn>) => {
       if (log) changeTurns(previous => previous.map(turn => turn.id === current.id ? { ...turn, ...patch } : turn));
     };
     const check = () => {
-      if (active.current !== current || current.stopped) throw new DOMException('已停止画风生成。', 'AbortError');
+      if (active.current !== current || current.stopped) throw new DOMException('已停止图片生成。', 'AbortError');
     };
     try {
       const input = await prepare();
       check();
       current.sent = true;
-      const generated = await generateStyle({ ...input, requestId: current.id, model, effort });
+      const request = { requestId: current.id, model: selected.model, effort: selectedEffort };
+      let generated: GeneratedImage;
+      if ('sketch' in input) {
+        const bytes = await generateSketch({ ...input, ...request });
+        generated = { image: new Blob([bytes], { type: 'image/png' }), recipe: '' };
+      } else if ('transparent' in input) generated = { image: await generateAsset({ ...input, ...request }), recipe: '' };
+      else generated = await generateStyle({ ...input, ...request });
       check();
+      setPhase(imageLabels[mode].reading);
       const result = await complete(generated, current.id, check);
-      update({ reply: '已生成一张独立的画风候选。', review: '提案待选' });
+      update({ reply: imageLabels[mode].reply, review: '提案待选' });
       return result;
     } catch (error) {
       if (active.current !== current || current.stopped) {
@@ -171,12 +217,27 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
     }
   }
 
+  function drawStyle<T>(prepare: () => Promise<StyleImageInput>, complete: CompleteImage<T>,
+    log?: Pick<CodexTurn, 'user' | 'scope'>, requested?: ModelChoice) {
+    return drawImage(log ? 'transfer' : 'trial', prepare, complete, log, requested);
+  }
+
+  function drawAsset<T>(input: GeneratedAssetInput, complete: (image: Blob, id: string, check: () => void) => Promise<T>) {
+    return drawImage('asset', async () => input, (generated, id, check) => complete(generated.image, id, check),
+      { user: input.description, scope: '生成素材' });
+  }
+
+  function drawGeneratedLayer<T>(prepare: () => Promise<SketchInput>, complete: (image: Blob, id: string, check: () => void) => Promise<T>,
+    log: Pick<CodexTurn, 'user' | 'scope'>) {
+    return drawImage('layer', prepare, (generated, id, check) => complete(generated.image, id, check), log);
+  }
+
   useEffect(() => () => {
     const current = active.current;
     active.current = null;
     if (current?.sent) void stopCodex(current.id).catch(() => undefined);
-    if (desktopCodex) void forgetCodex(conversation.current).catch(() => undefined);
-  }, []);
+    if (desktopCodex && history) void forgetCodex(conversation.current).catch(() => undefined);
+  }, [history]);
 
   async function send(text: string, snapshot: EditorSnapshot, selection: Mask | null, brushes: BrushPreferences, mode: CodexMode) {
     const message = text.trim();
@@ -201,9 +262,9 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
       if (active.current !== current) return;
       if (current.stopped) { update({ error: '已停止。' }); return; }
       current.sent = true;
-      setPhase('正在发送给 Codex…');
+      setPhase('正在发送给 AI…');
       if (mode === 'sketch') {
-        const generated = await generateSketch({ requestId: current.id, model, message, sketch: captured.selection ?? captured.canvas });
+        const generated = await generateSketch({ requestId: current.id, model, effort, message, sketch: captured.selection ?? captured.canvas });
         if (active.current !== current) return;
         if (current.stopped) { update({ error: '已停止。' }); return; }
         const proposal = await buildSketchProposal(generated, snapshot.doc, scope);
@@ -262,13 +323,24 @@ export function useCodex(doc: PaintDocument, enabled: boolean, receive: ReceiveP
 
   function setModel(value: string) {
     const candidate = models.find(item => item.model === value);
-    if (candidate && !active.current) setChoice({ model: value, effort: candidate.defaultReasoningEffort ?? optionsFor(candidate)[0] });
+    if (candidate && !active.current) recordChoice({ model: value, effort: defaultEffortFor(candidate) });
   }
 
   function setEffort(value: string | undefined) {
-    if (!active.current && (!value || efforts.includes(value))) setChoice({ model, effort: value });
+    if (!active.current && model && (!value || efforts.includes(value))) recordChoice({ model, effort: value });
+  }
+
+  function recordChoice(next: ModelChoice | null) {
+    setChoice(next);
+    try {
+      if (next) localStorage.setItem(modelPreference, JSON.stringify(next));
+      else localStorage.removeItem(modelPreference);
+    } catch { /* Keep the current choice when local storage is unavailable. */ }
   }
 
   return { connection, connectionError, connect, models, model, setModel, effort, defaultEffort, efforts, setEffort,
-    turns, historyError, draft, setDraft, phase, send, drawStyle, stop, reset, conversationId, markReview };
+    resetModel: () => { if (!active.current) recordChoice(null); },
+    turns, historyError, draft, setDraft, phase, inAssetGeneration: active.current?.image === 'asset',
+    inLayerGeneration: active.current?.image === 'layer',
+    send, drawStyle, drawAsset, drawGeneratedLayer, stop, reset, conversationId, markReview };
 }

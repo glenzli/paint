@@ -1,7 +1,13 @@
-use std::{collections::BTreeMap, fs, io::Write, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use infer_runtime_client::{Client, DiscoveryResolver};
+use infer_runtime_client::{Client, DiscoveryResolver, Error as RuntimeError};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tauri::{
@@ -16,6 +22,9 @@ use crate::subject_selection::{CAPABILITY as SUBJECT_CAPABILITY, CONTRACT as SUB
 const EDGE: u32 = 512;
 const MAX_PNG: usize = 2 * 1024 * 1024;
 const CAPABILITY: &str = "infer.vision.image-completion";
+const PAINT_BUNDLE_ID: &str = "com.glenzli.paint";
+const CREDENTIAL_SETTING: &str = "infer-credential-path.json";
+const MAX_SETTING_BYTES: u64 = 8192;
 
 #[derive(Default)]
 pub struct RepairJobs(JobSlot);
@@ -69,22 +78,41 @@ pub struct RepairStatus {
 fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_config_dir()
-        .map(|directory| directory.join("infer-credential-path.json"))
+        .map(|directory| directory.join(CREDENTIAL_SETTING))
         .map_err(|error| error.to_string())
+}
+
+fn read_credential_selection(path: &Path) -> Result<Option<PathBuf>, String> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_SETTING_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_SETTING_BYTES {
+        return Err("本地推理连接配置过大。".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
 pub(crate) fn credential_path(app: &AppHandle) -> Result<Option<PathBuf>, String> {
     if let Some(path) = std::env::var_os("PAINT_INFER_CREDENTIAL_FILE") {
         return Ok(Some(path.into()));
     }
-    match fs::read(config_path(app)?) {
-        Ok(bytes) if bytes.len() <= 8192 => {
-            serde_json::from_slice(&bytes).map_err(|error| error.to_string())
-        }
-        Ok(_) => Err("本地推理连接配置过大。".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
+    let selected = read_credential_selection(&config_path(app)?)?;
+    let preview = app
+        .config()
+        .identifier
+        .strip_prefix(PAINT_BUNDLE_ID)
+        .is_some_and(|suffix| suffix.starts_with('.'));
+    if selected.is_some() || !preview || std::env::var_os("PAINT_INFER_ENDPOINT").is_some() {
+        return Ok(selected);
     }
+    let shared = app.path().config_dir().map_err(|error| error.to_string())?;
+    read_credential_selection(&shared.join(PAINT_BUNDLE_ID).join(CREDENTIAL_SETTING))
 }
 
 pub(crate) fn client(credential: Option<PathBuf>) -> Result<Client, String> {
@@ -188,7 +216,15 @@ async fn complete(client: Client, image: &[u8], mask: &[u8]) -> Result<Response,
             &BTreeMap::new(),
         )
         .await
-        .map_err(|error| format!("本地修复失败：{error}"))?;
+        .map_err(|error| match &error {
+            RuntimeError::Api { code, .. } if code == "intent_forbidden" => {
+                "请在 Infer Runtime 的「Apps 与访问」为 Paint 授予 vision.complete_image 并应用配置。".into()
+            }
+            RuntimeError::Api { code, .. } if code == "invalid_api_key" => {
+                "Paint 的本地推理凭证已失效。请在修复设置中重新选择凭证。".into()
+            }
+            _ => format!("本地修复失败：{error}"),
+        })?;
     let raster = result.raster;
     if result.source_revision != source_revision
         || result.mask_revision != mask_revision

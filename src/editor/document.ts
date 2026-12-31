@@ -1,20 +1,27 @@
-import { placementAngle, placementScale, toLocal, toWorld, turnPoint, withLayerAngle, type Placement, type Point, type Rect } from './geometry';
-import { transformMask, type Mask, type SavedSelection } from './mask';
+import { advancedPlacement, corners, hasWarp, placedBounds, placementAngle, placementPlane, placementQuad, placementScale, placementScaleY, toLocal, toWorld,
+  turnPoint, withLayerAngle, type Placement, type Point, type Rect } from './geometry';
+import { meshMask, paintMeshMask, projectMask, transformMask, type Mask, type SavedSelection } from './mask';
 import { adjustmentLabel, type AdjustmentEffect } from './adjustments';
 import { type BlendMode } from './blend';
 import { type PrintSetup } from './color';
+import { fillModes, type LayerFill } from './fill';
+import { mapPath, type SavedPath } from './path';
+import { type GenerationRecipe } from './generated-layer';
 import { checkImageSize, loadP3Source, RasterSurface, snapshotTile, type ImageSource, type WideImageSource } from './raster';
 import { textPoint, type TextStyle } from './text';
 import { type SavedPlan } from './plans';
+import { samePuppet } from './puppet';
 import { P3_16 } from './wide-color';
 
-interface LayerBase { id: string; name: string; visible: boolean; locked: boolean; opacity: number; blendMode?: BlendMode }
+interface LayerBase { id: string; name: string; visible: boolean; locked: boolean; opacity: number; blendMode?: BlendMode; maskPathId?: string }
 interface ClipBase extends LayerBase { clipped?: AdjustmentLayer[] }
 export interface RasterLayer extends ClipBase {
   kind: 'raster';
   surface: RasterSurface;
   placement: Placement;
   mask?: Mask | null;
+  generation?: GenerationRecipe;
+  smartObject?: PaintDocument;
 }
 export interface AdjustmentLayer extends LayerBase {
   kind: 'adjustment';
@@ -38,6 +45,9 @@ export interface TextLayer extends ClipBase {
 export type ClipTarget = RasterLayer | GroupLayer | TextLayer;
 export type Layer = ClipTarget | AdjustmentLayer;
 
+export interface Guide { id: string; axis: 'x' | 'y'; position: number }
+export const MAX_GUIDES = 64;
+
 export interface PaintDocument {
   id: string;
   projectId: string;
@@ -47,6 +57,10 @@ export interface PaintDocument {
   layers: Layer[];
   plans?: SavedPlan[];
   selections?: SavedSelection[];
+  activeSelection?: Mask;
+  paths?: SavedPath[];
+  protectionPathId?: string;
+  guides?: Guide[];
   printSetup?: PrintSetup;
   workingSpace?: typeof P3_16;
 }
@@ -88,6 +102,21 @@ export function pixels(name: string, frame: Rect, source?: ImageSource, wide = s
   };
 }
 
+export function fillLayer(frame: Rect, fill: LayerFill, wide: boolean, mask: Mask | null): RasterLayer {
+  const name = fillModes.find(mode => mode.id === fill.mode)!.label;
+  const layer: RasterLayer = {
+    ...layerBase(name), kind: 'raster', surface: new RasterSurface(frame.width, frame.height, undefined, wide, fill),
+    placement: { x: frame.x, y: frame.y, turn: 0, flipX: false, flipY: false },
+  };
+  return mask ? { ...layer, mask: maskInLayer(mask, layer) } : layer;
+}
+
+export function setLayerFill(layer: Layer, fill: LayerFill): Layer {
+  if (layer.kind !== 'raster' || !layer.surface.fill || layer.surface.fill === fill) return layer;
+  const { width, height, wide } = layer.surface;
+  return { ...layer, surface: new RasterSurface(width, height, undefined, wide, fill) };
+}
+
 export function adjustment(effect: AdjustmentEffect, mask: Mask | null = null, name = adjustmentLabel(effect.type)): AdjustmentLayer {
   return { ...layerBase(name), kind: 'adjustment', effect, mask, feather: mask?.feather ?? 0 };
 }
@@ -110,19 +139,64 @@ export function layerMask(layer: Layer): Mask | null {
   if (layer.kind === 'group') return layer.mask;
   const mask = worldMasks.get(layer) ?? (layer.kind === 'text'
     ? transformMask(layer.mask, point => textPoint(layer, point))
-    : transformMask(layer.mask, point => toWorld(point, layer.placement, layer.surface), placementScale(layer.placement)));
+    : hasWarp(layer.placement) ? meshMask(layer.mask, { quad: corners(layer.surface.bounds) }, placementPlane(layer.placement, layer.surface))
+      : advancedPlacement(layer.placement) ? projectMask(layer.mask, corners(layer.surface.bounds), placementQuad(layer.placement, layer.surface))
+      : transformMask(layer.mask, point => toWorld(point, layer.placement, layer.surface), placementScale(layer.placement)));
   worldMasks.set(layer, mask);
   return mask;
 }
 
-export function setLayerMask(layer: Layer, mask: Mask | null): Layer {
-  if (layer.kind === 'adjustment') return { ...layer, mask, feather: mask?.feather ?? 0 };
-  if (layer.kind === 'group') return { ...layer, mask };
-  if (layer.kind === 'text') {
-    return { ...layer, mask: mask && transformMask(mask, point => turnPoint({ x: point.x - layer.origin.x, y: point.y - layer.origin.y }, -layer.turn)) };
+export function maskInLayer(mask: Mask, { placement, surface }: RasterLayer): Mask {
+  if (!advancedPlacement(placement)) {
+    return transformMask(mask, point => toLocal(point, placement, surface), 1 / placementScale(placement));
   }
-  return { ...layer, mask: mask && transformMask(mask, point => toLocal(point, layer.placement, layer.surface),
-    1 / placementScale(layer.placement)) };
+  const footprint = placedBounds(surface.bounds, placement, surface);
+  if (!mask.edits && !mask.boundary && !mask.feather && footprint.x >= mask.x && footprint.y >= mask.y
+    && footprint.x + footprint.width <= mask.x + mask.width && footprint.y + footprint.height <= mask.y + mask.height) return surface.bounds;
+  const local = corners(surface.bounds);
+  return hasWarp(placement) ? meshMask(mask, placementPlane(placement, surface), { quad: local })
+    : projectMask(mask, placementQuad(placement, surface), local);
+}
+
+export function setLayerMask(layer: Layer, mask: Mask | null): Layer {
+  if (layer.kind === 'adjustment') return { ...layer, mask, feather: mask?.feather ?? 0, maskPathId: undefined };
+  if (layer.kind === 'group') return { ...layer, mask, maskPathId: undefined };
+  if (layer.kind === 'text') {
+    return { ...layer, maskPathId: undefined,
+      mask: mask && transformMask(mask, point => turnPoint({ x: point.x - layer.origin.x, y: point.y - layer.origin.y }, -layer.turn)) };
+  }
+  if (hasWarp(layer.placement) && layer.mask && mask?.edits?.length === 2) {
+    const [prior, stroke] = mask.edits;
+    if (stroke.shape.kind === 'stroke' && (stroke.mode === 'add' || stroke.mode === 'subtract') && prior === layerMask(layer)?.edits?.[0]) {
+      const painted = paintMeshMask(layer.surface.bounds, layer.mask, placementPlane(layer.placement, layer.surface), stroke.shape, stroke.mode);
+      return painted === layer.mask ? layer : { ...layer, mask: painted, maskPathId: undefined };
+    }
+  }
+  return { ...layer, mask: mask && maskInLayer(mask, layer), maskPathId: undefined };
+}
+
+export function placeRasterLayer(layer: RasterLayer, placement: Placement): RasterLayer {
+  const previous = layer.placement;
+  const sameShape = placement.flipX === previous.flipX && placement.flipY === previous.flipY
+    && placementAngle(placement) === placementAngle(previous) && placementScale(placement) === placementScale(previous)
+    && placementScaleY(placement) === placementScaleY(previous) && placement.perspective === previous.perspective
+    && placement.mesh === previous.mesh && samePuppet(previous.puppet, placement.puppet);
+  const dx = placement.x - previous.x, dy = placement.y - previous.y;
+  if (sameShape && !dx && !dy) return previous.puppet === placement.puppet ? layer : { ...layer, placement };
+  const { surface } = layer;
+  const projected = advancedPlacement(previous) || advancedPlacement(placement);
+  const clipped = layer.clipped?.some(clip => clip.mask) ? layer.clipped.map(clip => {
+    if (!clip.mask) return clip;
+    const source = layerMask(clip)!;
+    let mask: Mask;
+    if (sameShape) mask = transformMask(source, point => ({ x: point.x + dx, y: point.y + dy }));
+    else if (hasWarp(previous) || hasWarp(placement)) mask = meshMask(source, placementPlane(previous, surface), placementPlane(placement, surface));
+    else if (projected) mask = projectMask(source, placementQuad(previous, surface), placementQuad(placement, surface));
+    else mask = transformMask(source, point => toWorld(toLocal(point, previous, surface), placement, surface),
+      placementScale(placement) / placementScale(previous));
+    return { ...clip, mask, feather: mask.feather ?? 0 };
+  }) : layer.clipped;
+  return { ...layer, placement, clipped };
 }
 
 export function setLayerMaskFeather(layer: Layer, width: number): Layer {
@@ -150,7 +224,7 @@ export async function promoteP3Layers(layers: Layer[]) {
   const decoded = new WeakMap<Blob, WideImageSource>();
   async function promote(layer: Layer): Promise<Layer> {
     if (layer.kind === 'group') return { ...layer, children: await convert(layer.children) };
-    if (layer.kind !== 'raster' || layer.surface.wide) return layer;
+    if (layer.kind !== 'raster' || layer.surface.wide || layer.smartObject) return layer;
     const old = layer.surface;
     const original = old.source;
     let source: ImageSource | undefined = original;
@@ -159,7 +233,7 @@ export async function promoteP3Layers(layers: Layer[]) {
       if (source.width !== old.width || source.height !== old.height) throw new Error('原图转换后的像素尺寸不匹配。');
       decoded.set(original.blob, source);
     }
-    const surface = new RasterSurface(old.width, old.height, source, true);
+    const surface = new RasterSurface(old.width, old.height, source, true, old.fill);
     for (const [key, tile] of old.edits) surface.restore(key, snapshotTile(tile));
     return { ...layer, surface };
   }
@@ -185,6 +259,13 @@ export function rotateDocument(doc: PaintDocument, turn: number): PaintDocument 
     const placement = withLayerAngle(layer.placement, placementAngle(layer.placement) + turn * 90);
     return { ...layer, clipped, placement: { ...placement, x: center.x - width / 2, y: center.y - height / 2 } };
   }
-  return { ...doc, frame: transformMask(doc.frame, rotatePoint), layers: doc.layers.map(turnLayer),
+  const guides = doc.guides?.map(guide => {
+    const axis = turn % 2 === 0 ? guide.axis : guide.axis === 'x' ? 'y' : 'x';
+    const point = rotatePoint({ x: guide.axis === 'x' ? guide.position : 0, y: guide.axis === 'y' ? guide.position : 0 });
+    return { ...guide, axis, position: point[axis] };
+  });
+  return { ...doc, frame: transformMask(doc.frame, rotatePoint), layers: doc.layers.map(turnLayer), guides,
+    paths: doc.paths?.map(path => ({ ...path, contours: mapPath(path.contours, rotatePoint) })),
+    activeSelection: doc.activeSelection && transformMask(doc.activeSelection, rotatePoint),
     selections: doc.selections?.map(selection => ({ ...selection, mask: transformMask(selection.mask, rotatePoint) })) };
 }

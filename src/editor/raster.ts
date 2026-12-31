@@ -1,4 +1,5 @@
 import { intersection, union, type Rect } from './geometry';
+import { type LayerFill } from './fill';
 import { readFileAsset, type NativeFileAsset } from './file-stream';
 import { checkImageSize } from './image-size';
 import { p3ToSrgb, readP3Pixels, srgbToP3, U16_MAX } from './wide-color';
@@ -193,6 +194,7 @@ export function cropTileSnapshot(snapshot: RasterSnapshot, original: Rect, area:
 
 const sourceTiles = new WeakMap<WideImageSource, Map<number, WideTile>>();
 const readers = new WeakMap<RasterTile, number>();
+const sharedTiles = new WeakSet<RasterTile>();
 const damageHistoryLength = 256;
 
 export class RasterSurface {
@@ -202,8 +204,10 @@ export class RasterSurface {
   private damageHistory: Rect[] = [];
 
   get generation() { return this.changeCount; }
+  get hasSource() { return Boolean(this.source || this.fill); }
 
-  constructor(readonly width: number, readonly height: number, readonly source?: ImageSource, readonly wide = source?.kind === 'p3') {
+  constructor(readonly width: number, readonly height: number, readonly source?: ImageSource,
+    readonly wide = source?.kind === 'p3', readonly fill?: LayerFill) {
     checkImageSize(width, height);
     this.columns = Math.ceil(width / TILE_SIZE);
   }
@@ -271,7 +275,7 @@ export class RasterSurface {
     // An sRGB original is split into different quads when a replacement tile first appears.
     this.markChanged(!existing && this.source?.kind === 'srgb' ? this.bounds : damage ?? rect);
     if (existing) {
-      if (!readers.has(existing)) return existing;
+      if (!readers.has(existing) && !sharedTiles.has(existing)) return existing;
       let copy: RasterTile;
       if (existing.kind === 'p3') {
         copy = { ...existing, pixels: existing.pixels.slice() };
@@ -345,7 +349,7 @@ export class RasterSurface {
   }
 
   retainForReading() {
-    const surface = new RasterSurface(this.width, this.height, this.source, this.wide);
+    const surface = new RasterSurface(this.width, this.height, this.source, this.wide, this.fill);
     for (const [key, tile] of this.edits) {
       readers.set(tile, (readers.get(tile) ?? 0) + 1);
       surface.edits.set(key, tile);
@@ -359,8 +363,17 @@ export class RasterSurface {
     } };
   }
 
+  fork() {
+    const surface = new RasterSurface(this.width, this.height, this.source, this.wide, this.fill);
+    for (const [key, tile] of this.edits) {
+      sharedTiles.add(tile);
+      surface.edits.set(key, tile);
+    }
+    return surface;
+  }
+
   duplicate() {
-    const copy = new RasterSurface(this.width, this.height, this.source, this.wide);
+    const copy = new RasterSurface(this.width, this.height, this.source, this.wide, this.fill);
     for (const [key, tile] of this.edits) {
       const target = copy.editableTile(key);
       if (target.kind === 'p3' && tile.kind === 'p3') target.pixels.set(tile.pixels);

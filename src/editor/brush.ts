@@ -1,9 +1,9 @@
-import { type RasterLayer } from './document';
+import { maskInLayer, type RasterLayer } from './document';
 import { StrokeStabilizer } from './brush-dynamics';
 import { isMediaPreset, paperGrain, tipCoverage, type MediaPreset } from './brush-tip';
 import { curveEvaluator } from './curves';
-import { clamp, intersection, pixelRect, placementScale, toLocal, toWorld, type Placement, type Point, type Rect } from './geometry';
-import { rasterMask, transformMask, type Mask } from './mask';
+import { clamp, hasWarp, intersection, pixelRect, placementScale, toLocal, toWorld, type Placement, type Point, type Rect } from './geometry';
+import { rasterMask, type Mask } from './mask';
 import { context2D, cropTileSnapshot, makeCanvas, snapshotTile, type RasterSnapshot, type WideTile } from './raster';
 import { type PixelChange } from './store';
 import { U16_MAX, type RGB16 } from './wide-color';
@@ -111,7 +111,7 @@ export class BrushStroke {
     const stepY = toWorld({ x: 0, y: 1 }, placement, surface);
     this.paper = (x, y) => paperGrain(origin.x + x * (stepX.x - origin.x) + y * (stepY.x - origin.x),
       origin.y + x * (stepX.y - origin.y) + y * (stepY.y - origin.y));
-    const shape = transformMask(clip, point => toLocal(point, layer.placement, layer.surface), this.localScale);
+    const shape = maskInLayer(clip, layer);
     this.clip = intersection(layer.surface.bounds, shape);
     this.mask = shape.edits || shape.feather ? shape : null;
     this.maskPixels = this.mask && masks ? masks.tilesFor(clip, layer) : new Map();
@@ -125,8 +125,14 @@ export class BrushStroke {
     this.append(this.localSample(point ?? world, world.pressure));
   }
 
-  private localSample(point: Point, pressure: number): Sample {
-    return { ...toLocal(point, this.layer.placement, this.layer.surface), pressure, distance: 0 };
+  private localSample(point: Point, pressure: number): Sample | null {
+    const { placement, surface } = this.layer;
+    const local = toLocal(point, placement, surface);
+    if (placement.perspective || hasWarp(placement)) {
+      const margin = this.brush.size * this.localScale;
+      if (!(local.x >= -margin && local.y >= -margin && local.x <= surface.width + margin && local.y <= surface.height + margin)) return null;
+    }
+    return { ...local, pressure, distance: 0 };
   }
 
   private pressureAtNib(input: number) {
@@ -134,7 +140,8 @@ export class BrushStroke {
     return this.pressureResponse ? this.pressureResponse(input) : clamp(input, 0, 1);
   }
 
-  private append(local: Sample) {
+  private append(local: Sample | null) {
+    if (!local) { this.last = null; return; }
     if (!this.last) {
       this.dab(local);
       this.distanceToNext = this.spacing;
@@ -180,7 +187,7 @@ export class BrushStroke {
     if (!this.spraysWhileHeld || !this.last || ms <= 0) return;
     // A stationary spray deposits under the nib even while the travelling path is filtered.
     const point = this.stabilizer && this.lastInput ? this.localSample(this.lastInput, this.lastInput.pressure) : this.last;
-    this.stampMaterial('airbrush', point, 1, ms / AIRBRUSH_INTERVAL);
+    if (point) this.stampMaterial('airbrush', point, 1, ms / AIRBRUSH_INTERVAL);
   }
 
   // Delay just the last few ink dabs so releasing the pointer can shape the tip.

@@ -3,9 +3,10 @@ import { ACTIVE_BRUSH_ID, type BrushPreferences } from './brush-library';
 import { isMediaPreset } from './brush-tip';
 import { numericEffect, parseAdjustment } from './adjustments';
 import { adjustment, pixels, setLayerMask, type Layer, type PaintDocument } from './document';
+import { type GenerationBinding } from './generated-layer';
 import { pixelRect, type Rect } from './geometry';
 import { clipMask, type Mask } from './mask';
-import { MAX_PLAN_LAYERS, sameFrame } from './plans';
+import { MAX_PLAN_LAYERS, sameFrame, type GeneratedAssetKind } from './plans';
 import { context2D, encodeCanvas, loadSource, makeCanvas } from './raster';
 import { dictionary, numberIn } from './validation';
 import { P3_16, workingHex } from './wide-color';
@@ -21,6 +22,8 @@ export interface Proposal extends ProposalBinding {
   activeLayerId?: string;
   selection?: Mask;
   styleSource?: string;
+  asset?: GeneratedAssetKind;
+  generation?: GenerationBinding;
 }
 
 export async function readProposal(file: File, doc: PaintDocument, selection: Mask | null, brushes?: BrushPreferences): Promise<Proposal> {

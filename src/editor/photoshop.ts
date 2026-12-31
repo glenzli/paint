@@ -41,6 +41,8 @@ export function photoshopExportWarnings(doc: PaintDocument) {
         continue;
       }
       if (layer.kind === 'text') warnings.add('文字已转为像素层');
+      if (layer.kind === 'raster' && layer.smartObject) warnings.add('智能对象以像素图层导出，内部图层保存在 .paint');
+      if (layer.kind === 'raster' && layer.surface.fill) warnings.add('填充以像素图层导出，可编辑参数保存在 .paint');
       if (layer.clipped?.length) warnings.add('剪贴调整以像素输出');
       if (layer.kind === 'group') inspect(layer.children);
     }

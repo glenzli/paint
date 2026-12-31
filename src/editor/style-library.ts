@@ -22,7 +22,13 @@ export interface StyleProfile {
   direction: string;
   references: StyleReference[];
   sample?: ArrayBuffer;
+  preview?: StylePreview;
+  category?: string;
+  material?: string;
+  preserveLinesByDefault?: boolean;
 }
+
+export interface StylePreview { url: string; column: number; row: number }
 
 interface TrialRecord { id: string; at: number; draft: StyleDraft; model: string }
 export type StyleTrial = TrialRecord & (
@@ -32,13 +38,39 @@ export type StyleTrial = TrialRecord & (
 );
 export type CompletedStyleTrial = Extract<StyleTrial, { state: 'complete' }>;
 
-export const builtinStyles: readonly StyleProfile[] = [
-  { id: 'watercolor', name: '透明水彩', direction: 'Transparent watercolor washes on textured cotton paper, subtle pigment granulation and blooms, soft wet edges against a few sharply drawn graphite details. Let the paper show through bright areas.', references: [] },
-  { id: 'cel-anime', name: '赛璐珞动画', direction: 'Clean hand-drawn animation contours, tapered ink lines, flat color regions and one or two distinctly shaped cel-shadow tones, with understated painted light in the background.', references: [] },
-  { id: 'ink-wash', name: '墨线淡彩', direction: 'Expressive pressure-weighted ink contours and dry hatching, with a few translucent color washes and conspicuous paper between marks. Retain structure in the linework.', references: [] },
-  { id: 'geometric', name: '几何抽象', direction: 'Simplify shapes into interlocking geometric planes and rhythmic flat color. Use a limited palette, different sizes of crisp shapes, and a few contrasting edges to articulate key forms.', references: [] },
-  { id: 'print', name: '手工版画', direction: 'Hand-printed relief illustration with chiseled marks, bold silhouettes, limited ink colors, tiny registration irregularities and a warm paper ground.', references: [] },
+type Preset = [id: string, name: string, category: string, material: string, direction: string, preserveLinesByDefault?: boolean];
+
+const painterly: Preset[] = [
+  ['impasto', '后印象派厚涂', '绘画媒材', '梵高式的向日葵黄与旋涡笔触', 'Post-impressionist oil with dense, directional impasto, sunflower yellows against cobalt, and energetic curved strokes that follow the source forms. Keep the source subjects and their positions.'],
+  ['cubist', '立体主义', '抽象与设计', '毕加索式的多视点切面', 'Cubist abstraction using layered angular facets, flattened planes, overlapping views suggested in the rendering, and an ochre and blue palette. Keep the spatial placement and identifying shapes of the subject.'],
+  ['xieyi', '写意水墨', '中国画', '宣纸留白、浓淡与飞白', 'Freehand Chinese xieyi ink on xuan paper. Use economical calligraphic marks, wet and dry ink gradients, restrained color, and expansive existing negative space.'],
+  ['gongbi', '工笔重彩', '中国画', '细线勾勒、薄层设色', 'Chinese gongbi painting with delicate even contours, meticulous feather or surface patterning, and layered mineral colors on warm silk. Preserve shapes and outlines with fine brush control.'],
+  ['blue-green', '青绿山水', '中国画', '《千里江山图》一类的石青石绿', 'Classical Chinese blue-green painting. Use malachite and azurite pigment planes, finely traced ridges and edges, pale gold undertones, and atmospheric separation. Apply the palette and medium to the existing subjects and spatial layout.'],
+  ['cel-anime', '日系赛璐珞', '动画与漫画', '干净轮廓、平涂与块状阴影', 'Hand-drawn Japanese cel animation with clean tapered contours, flat color regions, and one or two sharply shaped shadows. Keep the existing composition and camera.'],
+  ['gag-comic', '夸张搞笑漫画', '动画与漫画', '表情夸张、角色比例变形、弹性线条', 'Redraw the existing characters as visibly funny gag-comic caricatures. Put humor into the character acting and shapes: exaggerate eyes, brows, mouth or beak, push head-to-body proportions, and use elastic gesture contours while keeping the original action, gaze direction, position, and distinguishing features. Choose exaggerations suited to the actual subject, including animals. Use lively ink outlines, clear silhouettes, and simple flat colors. Give existing objects playful shapes if the source has no characters. Express the humor through the drawing and keep the original cast and scene. Add captions, comic symbols, or props only when requested.', false],
+  ['watercolor', '透明水彩', '绘画媒材', '轻薄罩染、纸纹与水痕', 'Transparent watercolor washes on cold pressed paper, pigment granulation and blooms, soft wet edges and a few precisely drawn details. Keep the paper visible in the highlights.'],
+  ['crayon', '蜡笔', '绘画媒材', '断续蜡痕、手工纸面', 'Wax crayon with tactile broken-color strokes on toothed paper, softly rounded masses, and direct blocks of pigment. Preserve closely placed hand-drawn marks.'],
 ];
+
+const graphic: Preset[] = [
+  ['ink-wash', '墨线淡彩', '绘画媒材', '钢笔排线、透明淡彩', 'Pressure-weighted ink contours and dry hatching with a few translucent color washes. Retain structure in the linework.'],
+  ['geometric', '几何抽象', '抽象与设计', '平面切分、有限配色', 'Simplify existing forms into interlocking geometric planes and rhythmic flat colors, with a few contrasting edges to articulate key features.'],
+  ['print', '手工版画', '绘画媒材', '刀刻线条、套色纸纹', 'Hand-printed relief illustration with chiseled marks, bold silhouettes, limited ink colors, and subtle registration irregularities on warm paper.'],
+  ['oil', '写实油画', '绘画媒材', '混色层次、写实光影', 'Representational oil painting, mixed pigments, believable surface volume, carefully lost and found edges, and quiet reflected light.'],
+  ['graphite', '铅笔素描', '绘画媒材', '石墨排线与黑白明暗', 'Monochrome graphite drawing with layered pencil hatching, a soft range of values, crisp defining accents, and visible paper texture.'],
+  ['pastel', '柔和粉彩', '绘画媒材', '柔边、粉粒与明亮色层', 'Dry soft pastel on toned paper, visible chalk pigment grains, broad softened edges, gentle value transitions, and selective firmer highlights.'],
+  ['paper', '剪纸拼贴', '抽象与设计', '纸纤维与分层剪影', 'Layered cut-paper collage with tactile colored fibers, distinct silhouettes, slight paper edge shadows, and clean overlaps that follow the source structure.'],
+  ['pop-print', '复古波普', '动画与漫画', '点阵印刷、醒目撞色', 'Retro pop-art print with bold contours, offset primary colors, and clearly visible halftone dots. Keep any existing text positions and leave the remaining artwork free of added lettering.'],
+  ['pixel', '像素插画', '动画与漫画', '清晰像素、限定色板', 'Hand-placed 32-bit pixel-art blocks, a compact color palette and selective dithering. Align hard pixel edges and preserve the original composition and silhouette.'],
+];
+
+function presets(sheet: string, items: Preset[]): StyleProfile[] {
+  const url = `${import.meta.env.BASE_URL}styles/${sheet}.webp`;
+  return items.map(([id, name, category, material, direction, preserveLinesByDefault], index) => ({ id, name, category, material, direction, preserveLinesByDefault, references: [],
+    preview: { url, column: index % 3, row: Math.floor(index / 3) } }));
+}
+
+export const builtinStyles: readonly StyleProfile[] = [...presets('painterly', painterly), ...presets('graphic', graphic)];
 
 export const emptyStyleDraft: StyleDraft = { name: '', direction: '', feedback: '', references: [] };
 
@@ -103,6 +135,11 @@ export async function readStyleLibrary() {
     inStore('trials', 'readonly', store => store.getAll()) as Promise<StyleTrial[]>,
   ]);
   return { draft: draft ?? emptyStyleDraft, profiles, trials: trials.sort((a, b) => b.at - a.at) };
+}
+
+export async function readStyleProfile(id: string) {
+  return builtinStyles.find(profile => profile.id === id) ??
+    await inStore('profiles', 'readonly', store => store.get(id)) as StyleProfile | undefined;
 }
 
 export function writeStyleDraft(draft: StyleDraft) {

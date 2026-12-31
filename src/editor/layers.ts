@@ -34,6 +34,24 @@ export function listLayers(stack: Layer[]): Layer[] {
   });
 }
 
+export function selectedRoots(layers: Layer[], ids: readonly string[]): LayerLocation[] {
+  const selected = new Set(ids);
+  const result: LayerLocation[] = [];
+  function visit(stack: Layer[], parents: ClipTarget[], clipped = false) {
+    for (const [index, layer] of stack.entries()) {
+      if (selected.has(layer.id)) {
+        result.push({ layer, stack, index, parents, clipped });
+      } else if (layer.kind !== 'adjustment') {
+        const trail = [...parents, layer];
+        if (layer.clipped) visit(layer.clipped, trail, true);
+        if (layer.kind === 'group') visit(layer.children, trail);
+      }
+    }
+  }
+  visit(layers, []);
+  return result;
+}
+
 export function changeLayer(stack: Layer[], id: string, change: (layer: Layer) => Layer): Layer[] {
   const found = findLayer(stack, id);
   if (!found) return stack;
@@ -97,7 +115,8 @@ export function cloneLayer(layer: Layer): Layer {
   if (layer.kind === 'adjustment') return { ...layer, id };
   const clipped = layer.clipped?.map(item => ({ ...item, id: newId() }));
   if (layer.kind === 'group') return { ...layer, id, clipped, children: layer.children.map(cloneLayer) };
-  return layer.kind === 'raster' ? { ...layer, id, clipped, surface: layer.surface.duplicate() } : { ...layer, id, clipped };
+  return layer.kind === 'raster' ? { ...layer, id, clipped, surface: layer.smartObject ? layer.surface : layer.surface.duplicate() }
+    : { ...layer, id, clipped };
 }
 
 export function checkLayerTree(stack: Layer[], depth = 0): number {

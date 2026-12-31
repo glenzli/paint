@@ -8,6 +8,8 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
 };
 
+use super::runtime::is_executable;
+
 const MAX_MESSAGE: u64 = 8 * 1024 * 1024;
 const MAX_IMAGE_MESSAGE: u64 = 24 * 1024 * 1024;
 const CONFIG: &[&str] = &[
@@ -30,10 +32,7 @@ const CONFIG: &[&str] = &[
     "features.skip_host_skill_discovery=true",
 ];
 
-fn executable_candidates() -> Vec<PathBuf> {
-    if let Some(path) = std::env::var_os("PAINT_CODEX_BIN").filter(|path| !path.is_empty()) {
-        return vec![PathBuf::from(path)];
-    }
+pub(super) fn automatic_executables() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(path) = std::env::var_os("PATH") {
         candidates.extend(
@@ -65,16 +64,23 @@ pub struct Session {
 }
 
 impl Session {
-    pub async fn connect(directory: &Path) -> Result<Self, String> {
-        Self::connect_mode(directory, false).await
+    pub async fn connect(directory: &Path, executable: Option<&Path>) -> Result<Self, String> {
+        Self::connect_mode(directory, executable, false).await
     }
 
-    pub async fn connect_for_image(directory: &Path) -> Result<Self, String> {
-        Self::connect_mode(directory, true).await
+    pub async fn connect_for_image(
+        directory: &Path,
+        executable: Option<&Path>,
+    ) -> Result<Self, String> {
+        Self::connect_mode(directory, executable, true).await
     }
 
-    async fn connect_mode(directory: &Path, image_generation: bool) -> Result<Self, String> {
-        let mut session = Self::spawn(directory, image_generation)?;
+    async fn connect_mode(
+        directory: &Path,
+        executable: Option<&Path>,
+        image_generation: bool,
+    ) -> Result<Self, String> {
+        let mut session = Self::spawn(directory, executable, image_generation)?;
         session.call("initialize", json!({
             "clientInfo": {"name":"paint","title":"Paint","version":env!("CARGO_PKG_VERSION")},
             "capabilities": {"experimentalApi":true,"requestAttestation":false}
@@ -91,11 +97,14 @@ impl Session {
         Ok(session)
     }
 
-    fn spawn(directory: &Path, image_generation: bool) -> Result<Self, String> {
-        for binary in executable_candidates()
-            .into_iter()
-            .filter(|path| path.is_file())
-        {
+    fn spawn(
+        directory: &Path,
+        executable: Option<&Path>,
+        image_generation: bool,
+    ) -> Result<Self, String> {
+        let candidates =
+            executable.map_or_else(automatic_executables, |path| vec![path.to_path_buf()]);
+        for binary in candidates.into_iter().filter(|path| is_executable(path)) {
             let mut command = Command::new(binary);
             command
                 .args(["app-server", "--stdio", "--log-dir"])
@@ -135,7 +144,7 @@ impl Session {
                 });
             }
         }
-        Err("未找到可运行的 Codex。请安装并登录本机 Codex，或设置 PAINT_CODEX_BIN。".into())
+        Err("未找到可运行的 Codex。请在应用设置中检查 CLI 路径。".into())
     }
 
     pub fn is_running(&mut self) -> bool {

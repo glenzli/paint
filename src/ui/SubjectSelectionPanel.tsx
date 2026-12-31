@@ -12,8 +12,8 @@ export function SubjectSelectionPanel({ connection, subject }: {
     : working ? 'SAM 正在选取主体…'
       : checking ? '正在检查 Infer Runtime…'
         : !status?.offersSubjectSelection ? '本机 Infer Runtime 需要提供 SAM 主体分割。'
-          : !status.hasCredential ? '请先连接 Paint 的本地推理凭证。'
-            : '点一下主体内部。选区生成后可用画笔加减边缘。';
+          : !status.hasCredential ? '首次连接时，在 Infer Runtime 的「Apps 与访问」为 Paint 授权，然后选择凭证。'
+            : '点一下主体内部。选区生成后可用画笔加减边缘，也可转为图层蒙版。';
 
   return <section className="inspector-block">
     <div className="section-heading"><h2>主体选择</h2>

@@ -20,19 +20,51 @@ Paint opens an editable kingfisher study on first launch. Use `npm run dev` for 
 ### Layers, selections, and masks
 
 - Place, duplicate, rename, reorder, hide, and lock pixel layers, and adjust their opacity. Pixel and adjustment layers support Normal, Multiply, Screen, Overlay, Soft Light, Darken, and Lighten. Opening an image locks the original as the bottom layer and adds an editable layer for drawing over it.
-- Nest and collapse layer groups or enable pass-through compositing. Press ⌘G to group selected layers. Move layers into or out of groups in the Layers panel. Select a pixel layer, text layer, or group and choose **New Clipped Adjustment** (新建剪贴调整) to grade that target within its own transparency bounds. Codex proposals that contain only adjustments can use clipped previews before acceptance.
-- The rectangle, lasso, and selection brush support replacing, adding, subtracting, intersecting, and inverting selections. The desktop app can also select a subject with local SAM. A selection constrains drawing and repair and can become an editable mask. The layer adjustment menu includes basic light and color, shadows and highlights, brightness and contrast, RGB levels and curves, exposure, white balance, adjustments by hue, vibrance, color balance, black and white, photo filters, channel mixer, selective color, 3D `.cube` LUTs, texture controls, invert, posterize, threshold, and gradient maps.
-- Name the current area in **Saved Selections** (保存的选区). Click its name to load it. Updates, renames, and deletions are undoable. Selections and hand-refined edges are kept in `.paint` projects and recovery drafts and follow canvas rotation. After cropping, a saved selection loads within the new canvas bounds.
-- Copy a selection to a separate pixel layer or export it as a transparent PNG. Both actions use the accepted composite and retain edge transparency and the working bit depth.
+- Nest and collapse layer groups or enable pass-through compositing. Command-click to add or remove individual layers and Shift-click for a contiguous range. Press ⌘G to group selected siblings. Drag a layer name to reorder the selection. Drop in the middle of a group to put the layers inside it, or near the top or bottom to place them beside it. The list scrolls at its edges. Releasing adds one undo step.
+- Masks and clipped adjustments follow their layer across groups. You can also reorder clipped adjustments under their owner. Select a pixel layer, text layer, or group and choose **New Clipped Adjustment** (新建剪贴调整) to grade that target within its own transparency bounds. Codex proposals that contain only adjustments can use clipped previews before acceptance.
+- Open **Align and Distribute** (对齐与分布) in the Layers panel. Align the edges or centers of two or more layers, or set equal spacing between three or more layers. Use **Guides** (参考线) above the canvas to add horizontal or vertical guides. Enter a position or drag the handle at the edge of the viewport. The Move tool snaps edges or centers to visible guides. Hold Option to temporarily bypass snapping. A batch move previews its bounds and commits in one undo step. Guides are saved in `.paint` version 18.
+- The rectangle, lasso, and selection brush support replacing, adding, subtracting, intersecting, and inverting selections. The desktop app can also select a subject with local SAM. Moving black-and-white dashes mark the selection outline, including holes. A selection constrains drawing and repair and can become an editable mask. The layer adjustment menu includes basic light and color, shadows and highlights, brightness and contrast, RGB levels and curves, exposure, white balance, adjustments by hue, vibrance, color balance, black and white, photo filters, channel mixer, selective color, 3D `.cube` LUTs, texture controls, invert, posterize, threshold, and gradient maps.
+- The magic wand selects contiguous pixels within a color tolerance. Turn off **Contiguous** (仅连续区域) to include matches anywhere. Color Range samples matching colors across the canvas with adjustable tolerance and transition softness. Preview it and choose **Apply Selection** (应用选区). Both tools sample the accepted composite.
+- Choose **Refine Edge** (精修边缘) with a selection active. The detail radius uses nearby colors to help preserve fine edges. Adjust smoothing, edge contrast, or shift the edge inward or outward, then apply or cancel the preview. Selection analysis samples up to four million pixels and limits edge refinement to the vicinity of the selection.
+- Open **Filters** (滤镜) above the canvas for Gaussian blur, sharpening, and edge-preserving noise reduction. An active selection becomes the filter mask. To target a single layer, use **New Clipped Adjustment** (新建剪贴调整) in the layer panel. All three filters preserve input pixel alpha. Parameter changes are undoable and stay editable when you reopen the `.paint` project. Format version 14 and later support these filters and high-resolution 8-bit masks.
+- Open **Transform Selection** (变换选框) from the toolbar or canvas context menu. Drag inside the box to move the selection, drag a corner to scale it proportionally, or use the arrow keys to nudge it. Hold Shift for larger nudges. The outline previews the gesture, and releasing adds a single undo step. You can reselect the last area after deselecting.
+- **Copy from Current Layer to New Layer** (从当前图层复制到新层) extracts pixels from the selected layer. **Copy Visible to New Layer** (复制可见合成到新层) uses the accepted composite. Both preserve edge transparency and the working bit depth. The selection stays active for masks, local adjustments, and AI strokes. The export menu can also save the selected area of the visible composite as a transparent PNG.
+- The active selection is restored from `.paint` version 17 and recovery drafts. Name additional reusable areas in **Selection Settings** (选区设置). Click a saved name to load it. Updates, renames, and deletions are undoable. Command-click a layer's mask button to load its mask as a selection.
 - Pixel, adjustment, and text layers and layer groups can use selections as masks. Paint to add or subtract from a mask, or feather its edge. A text mask moves with its text. A pass-through group's mask limits how the group affects the underlying image. An isolated group's mask limits the composite inside the group. The effect appears after each stroke, which can be undone on its own. Choose **Finish Mask Editing** (完成蒙版编辑) to return to your previous tool.
+
+### Shapes and paths
+
+Press P to open **Shapes and Paths** (形状与路径). Drag to create a rectangle, rounded rectangle, or ellipse on its own fill layer. Use Layer Properties to change its color and opacity. For a hard-edged selection, choose **Selection to Path** (选区转路径) from the selection menu or the canvas context menu. Tracing preserves separate contours and holes.
+
+In node editing mode, drag nodes and handles directly on the canvas. Option-click a node to switch between a corner and a curve. Double-click an edge to insert a node, or press Delete to remove the selected node. Each drag is undoable. Press Esc while dragging to cancel.
+
+Reuse a saved path as a selection, a linked layer mask, or an AI protection area. Node edits update linked masks and the protection boundary. Paint clips protected areas out of independent AI candidates during preview and adoption. With protection active, regenerate into an independent candidate layer. Version 23 of `.paint` saves paths, mask links, and AI protection.
+
+### Fill layers
+
+Use **New Fill Layer** (新建填充图层) in the layer toolbar to add a solid color, linear gradient, or radial gradient. An active selection becomes an editable layer mask. Fill layers support opacity, blend modes, and clipped adjustments for backgrounds, paper tinting, and local lighting.
+
+Use **Layer Properties** (图层属性) to change the fill type and edit up to eight gradient stops, each with its own color and opacity. Press G to move either gradient handle or draw a new line on the canvas. For a radial fill, the first handle sets the center and the second sets the radius. Release to record one undo step or press Esc while dragging to cancel.
+
+Paint computes fills for the visible region and composites them at 16-bit precision in Display P3 documents. Version 22 of `.paint` keeps the settings and masks editable. PSD, PSB, and OpenRaster store the visible fill as a pixel layer.
+
+### Smart objects
+
+Right-click a layer or an isolated group and choose **Convert to Smart Object** (转换为智能对象). Double-click the object's thumbnail to edit its individual pixel, text, mask, and adjustment layers. Choose **Finish Editing** (完成编辑) to update the main canvas. Duplicates share one source and have their own placement, transform, mask, and clipped filters.
+
+The source and its instances travel together in `.paint` format version 16. Small pixel edits recomposite the affected object tiles. PSD, PSB, and OpenRaster exports represent the object as a pixel layer. Its source layers remain editable in the native project.
 
 ### Brushes, transforms, and retouching
 
 - Brushes include hard round, soft round, pencil, ink, airbrush, and dry brush. Pencil pressure changes line width and graphite density, with the paper grain anchored to the canvas. Ink responds to pressure and tapers as you lift. The airbrush builds up color while held in place. Dry brush leaves uneven bristle marks along the stroke and deposits less color as the stroke continues. Diameter, hardness, flow, and tip pressure are adjustable on sRGB and 16-bit Display P3 pixel layers.
-- Expand **Pressure Curve** (压感曲线) in the brush properties to add, drag, or enter control points. The response stays monotonic from light to heavy pressure. Stroke stabilization smooths slow lines, catches up on fast gestures, preserves sharp turns, and follows through to the endpoint on lift. The built-in ink preset uses 28% stabilization. Set it to 0 to turn it off. Choose **Save Brush** (保存笔刷) to store the current preset, color, pressure curve, and stabilization in your local library.
+- Open **Brush Settings** (笔刷设置) above the canvas and expand **Pressure Curve** (压感曲线) to add, drag, or enter control points. The response stays monotonic from light to heavy pressure. Stroke stabilization smooths slow lines, catches up on fast gestures, preserves sharp turns, and follows through to the endpoint on lift. The built-in ink preset uses 28% stabilization. Set it to 0 to turn it off. Choose **Save Brush** (保存笔刷) to store the current preset, color, pressure curve, and stabilization in your local library.
 - The eraser supports pressure. The editor also includes an eyedropper, move tool, layer flipping, cropping, canvas rotation, and auto levels.
 - Press Y and click the canvas to create a text layer. Edit the content, font, size, alignment, and color in the properties panel, and position it with the move tool. The native project preserves the text and its style.
-- Select an editable pixel layer and press T for layer transform. Drag a corner for proportional scaling, the round handle for rotation, or inside the box to move. Hold Shift to snap rotation to 15° increments. You can also enter scale and rotation in the properties panel. The layer mask follows the transform, and the whole gesture is one undo step. The project keeps the original pixels so you can change the transform after reopening it.
+- Select an editable pixel layer or smart object and press T for layer transform. The toolbar offers proportional scale, independent scale, and four-corner perspective. Drag an edge handle in independent scale mode to change width or height, or drag any corner in perspective mode. Drag the round handle to rotate or inside the frame to move. Hold Shift to snap rotation to 15° increments. The properties panel has separate horizontal and vertical scale values and a rotation field.
+- Layer masks and clipped filters follow the transform. The canvas previews the drag and recomposites from the original image data on release. Each drag is one undo step. Independent scaling and perspective are saved in `.paint` version 19. After reopening, you can still move the corners, edit the original pixels, or edit the source layers inside the smart object. PSD, PSB, and OpenRaster exports retain the transformed pixel appearance.
+- Choose **Mesh Warp** (网格变形) in the layer transform toolbar to bend a pixel layer or smart object with a 4 × 4 grid of control points. Mesh warp works with perspective, and layer masks and clipped filter regions follow the grid. Each drag is one undo step. Esc cancels the current drag, and **Reset Mesh** preserves scale, rotation, and perspective. `.paint` version 20 saves the control points and keeps the source layers editable.
+- Choose **Puppet Warp** (操控变形) and click a pixel layer or smart object to place pins. Pin the areas you want to hold in place, then drag another pin to reshape its neighborhood. Layer masks and clipped filter regions follow the deformation. Option-click deletes a pin, and **Clear Pins** can be undone. `.paint` version 21 stores editable pins, including their current positions.
+- Select the pixel layer to reshape and choose **Filters → Liquify** (滤镜 → 液化). Drag to push pixels. Hold Option or choose **Restore** (还原) to reconstruct part of the image. Adjust the brush diameter and strength. An active selection protects the area outside it. Undo individual strokes or compare against the original before applying. Applying adds a pixel layer with the source layer's mask and blend settings and hides the original layer. Liquify supports sRGB and 16-bit Display P3. Both layers stay editable when you reopen the project.
 - The clone stamp and healing brush sample the accepted composite. Click to set the initial source, or Option-click to set a new one. The stamp copies texture and color. The healing brush blends the sampled texture with the tones around the destination. Each stroke is stored on its own pixel layer, with undo and layer opacity controls.
 
 ### Shortcuts
@@ -44,8 +76,11 @@ Paint opens an editable kingfisher study on first launch. Use `npm run dev` for 
 | T / ⌘T | Layer transform |
 | Y / ⌘G | Text / group selected layers |
 | L / Q / W | Lasso / selection brush / subject selection |
+| A / U | Magic wand / color range |
 | S / J / R | Clone stamp / healing brush / local AI repair |
 | ⇧ / ⌥ / ⇧⌥ | Add / subtract / intersect while drawing a selection |
+| ⌘A / ⌘D / ⇧⌘D / ⇧⌘I | Select all / deselect / reselect / invert |
+| ⌘J | Copy the selection from the current layer to a new layer, or duplicate the layer when there is no selection |
 | Space-drag / scroll | Pan / zoom |
 | [ / ] | Smaller / larger brush |
 | ⌘Z / ⇧⌘Z | Undo / redo |
@@ -91,7 +126,7 @@ Use **Open** (打开) to import OpenRaster (`.ora`), PSD, and PSB, and **Export*
 
 ## Local AI repair and subject selection
 
-In Infer Runtime's **Apps & Access** panel (Apps 与访问), create a Consumer for Paint. Grant `vision.complete_image` and `vision.segment_subject` as needed and allow local-only, offline, and no-fallback request constraints. In Paint, choose the App's credential file in either **Local AI Repair** (本地 AI 修复) or **Subject Selection** (主体选择). Both features share this connection. Paint uses the same Infer Runtime Rust SDK version as Shadow and discovers the service on the local machine. In development, `PAINT_INFER_CREDENTIAL_FILE` can point to the credential file and `PAINT_INFER_ENDPOINT` can specify a numeric loopback debug address.
+For the first connection, create a Consumer for Paint in Infer Runtime's **Apps & Access** panel (Apps 与访问). Grant `vision.complete_image` and `vision.segment_subject` as needed and allow local-only, offline, and no-fallback request constraints. Apply the configuration, then choose the App's credential file once in either **Local AI Repair** (本地 AI 修复) or **Subject Selection** (主体选择). Both features share the connection. Paint preview builds that use local discovery can also use the connection saved by the main app. Paint shares Shadow's Infer Runtime Rust SDK version. In development, `PAINT_INFER_CREDENTIAL_FILE` can point to the credential file and `PAINT_INFER_ENDPOINT` can specify a numeric loopback debug address.
 
 Set these request constraints in the App record.
 
@@ -102,13 +137,13 @@ offline_required = true
 fallback = ["none"]
 ```
 
-Select or paint over a blemish and choose **Generate Repair** (生成修复). Paint crops the selected area and its surroundings to the 512 × 512 input required by local LaMa. It places the result back inside the mask at the original scale. Toggle or discard the preview, or accept it as a repair layer. You can keep drawing during inference. Paint checks for changes to the underlying repair area before accepting the preview.
+Select or paint over a blemish and choose **Generate Repair** (生成修复). Paint crops the selected area and its surroundings to the 512 × 512 input required by local LaMa. It places the result back inside the mask at the original scale. Choose **Review Repair Proposal** (查看修复方案) to switch or dismiss the preview in the AI tab, or accept it as a repair layer. You can keep drawing during inference. Paint checks for changes to the underlying repair area before accepting the preview.
 
-Press W and click inside a subject to get a grayscale mask from local SAM. Paint then switches to the selection brush. Paint to add to the selection or hold Option to subtract. Choose **New Local Adjustment** (新建局部调整) to use the current mask on the chosen adjustment layer. Saving the project keeps the SAM mask and your hand-painted refinements together.
+Press W and click inside a subject to get a grayscale mask from local SAM. Paint then switches to the selection brush. Paint to add to the selection or hold Option to subtract. Choose **Selection to Layer Mask** (选区转图层蒙版) in the toolbar to apply the selection to the current layer. **Filters** and **New Local Adjustment** also use it as the mask for a new adjustment layer. Saving the project keeps the SAM mask and your hand-painted refinements together.
 
-## Working with Codex
+## AI conversations
 
-The **Codex** dock on the right connects to the signed-in Codex on your machine. The model menu at the lower right of the input box offers the reasoning levels available for the selected model. Make a selection and send a message to attach the current canvas snapshot and a crop of the selection. The selection bounds the edit for that proposal. You can keep using canvas tools while Codex works.
+The right sidebar has equal-width **Layers** (图层) and **AI** tabs. The layer stack fills the Layers tab. Click **Properties** (属性) to adjust the selected layer and its mask. AI holds the conversation and proposals and runs through the signed-in Codex CLI on your Mac. Open **Settings** (应用设置) with the toolbar gear or ⌘, to view or select the CLI, check its connection, and change the model and reasoning level. Paint defaults to Sol 6.2 · Medium. The composer also has a model menu. Make a selection and send a message to attach the current canvas snapshot and a crop of the selection. The selection bounds the proposed edit. You can keep using canvas tools while AI works.
 
 Each stroke and adjustment has its own preview layer. Use **AI Proposals** (AI 方案) to switch between proposals and the accepted canvas. Check the individual layers you want and click **Accept Selected** (采纳所选) to add editable copies to the layer stack. Each acceptance can be undone as a unit. You can revisit proposals and their selections, and use links in the conversation to locate accepted layers.
 
@@ -129,13 +164,25 @@ Codex and manual drawing share brush presets. Ask Codex to use the active brush 
       ]
     }
 
+## Generate assets
+
+In the desktop app, click **Generate Assets** (生成素材) next to **Place Image** (置入图片) in the layer toolbar. Describe what you want to add and choose a transparent object or a full image or texture. Paint sends the asset description to the model in app settings. You can keep drawing during generation or reopen the panel to stop it.
+
+Click **Try Placement on Canvas** (在画布试摆), drag the asset into place, and drag a corner to resize it. Then choose **Place on New Layer** (放到新图层). The current selection determines the initial placement area when available. Paint preserves native PNG alpha and uses an editable mask to remove a detected solid magenta matte. It flags any remaining background in a requested cutout. Candidates, placement, and adopted layers are saved in the `.paint` project.
+
+## Generate a layer
+
+Choose **Generate Layer** (生成图层) above the canvas or from its context menu to use the visible canvas composite. Right-click a sketch layer to use that layer as the reference. Enter a direction, preview the candidate, and place it on a new layer. Context menus also provide layer properties, masks, duplication, visibility, zoom, and selection actions.
+
+A generated layer saves its source and direction. **Regenerate** (重新生成) reads the current linked layer or the visible composite below the result. Accept the candidate to update the layer while retaining its transform and mask. Direct pixel edits to the previous result are kept in a hidden backup layer. Projects with linked generation use `.paint` format version 15.
+
 ## Transfer and fit art styles
 
-Open **Style** (画风) in the right-hand panel. Choose transparent watercolor, cel animation, ink with light washes, geometric abstraction, relief print, or a saved style. Set the strength, optionally preserve the subject's original colors, and add direction for this edit. The default asks Codex to preserve the composition, subject identity, action, and hand-drawn lines and details. Inspect the candidate to judge how closely it follows that direction.
+Click **Style** (画风) in the toolbar to open a separate window. Browse 18 presets, including Van Gogh-style impasto, Cubism, freehand ink, gongbi, blue-and-green landscape, Japanese cel animation, gag comics, watercolor, and crayon. Each preset sends its own style directions and an original sample image. Set the strength, optionally preserve the subject's original colors, and add direction for this edit. **Gag Comics** (夸张搞笑漫画) defaults to reinterpreting expressions, proportions, and outlines while keeping characters recognizable and preserving the action and composition. Enable **Preserve Hand-Drawn Lines and Details** (保留手绘线条与细节) to limit changes to the original shapes.
 
-**Generate Style Candidate** (生成画风候选) uses Codex image generation on the accepted canvas. With a selection, Paint sends the cropped selection and masks the candidate to the actual selected pixels. Compare and accept the result as a separate layer in **AI Proposals**. Adjust the layer's opacity or mask, or undo its acceptance. If the artwork has changed since the request began, the candidate remains available for comparison. Generate again to incorporate the latest strokes.
+**Generate Style Candidate** (生成画风候选) uses Codex image generation on the accepted canvas. With a selection, Paint sends the cropped selection and masks the candidate to the actual selected pixels. Click **Preview on Canvas** (回到画布预览) to compare it in **AI Proposals**. Acceptance creates an editable layer at the top of the layer stack. Adjust its opacity or mask, or undo the acceptance. If the artwork has changed since the request began, the candidate remains available for comparison. Generate again to incorporate the latest strokes.
 
-In **Fit Style** (拟合画风), add up to three references or describe a style in words. Each sample uses the same test scene. Give feedback for the next round, enlarge two samples to compare them, or reuse the description of a promising round. **Save This Style** (保存这轮画风) keeps that round's recipe, references, and sample in the local library for other canvases. Cancelled, failed, and interrupted trials can be retried with their original settings. The style library and trial history are local. Canvas candidates travel with `.paint` projects and recovery drafts. Projects containing style-transfer plans use format version 13 to preserve the acceptance guard.
+In **Fit Style** (拟合画风), add up to three references or describe a style in words. Each sample uses the same test scene. Give feedback for the next round, enlarge two samples to compare them, or reuse the description of a promising round. **Save This Style** (保存这轮画风) keeps that round's recipe, references, and sample in the local library for other canvases. Cancelled, failed, and interrupted trials can be retried with their original settings. The style library and trial history are local. Canvas candidates travel with `.paint` projects and recovery drafts. Project format version 13 and later preserve the acceptance guard for style-transfer plans.
 
 ## Development priorities
 
@@ -151,7 +198,7 @@ Paint aims to support illustration, photo retouching, and image remixing in a si
 - The [document model](src/editor/document.ts), [undo history](src/editor/store.ts), and [pixel tiles](src/editor/raster.ts) define the editable data and its lifecycle.
 - The [WebGL2 compositor](src/editor/renderer.ts) is shared by interactive previews, levels sampling, and full-resolution export.
 - The [project format](src/editor/project.ts) stores original images and changed tiles. [Native reading](src-tauri/src/read_stream.rs) and [recovery storage](src-tauri/src/recovery_store.rs) provide chunked reads, project snapshots, and incremental saves. The [desktop entry point](src-tauri/src/main.rs) connects file dialogs and native commands.
-- The [Codex dock](src/ui/CodexDock.tsx) and [proposal executor](src/editor/proposal.ts) handle canvas context and previews. The [Codex bridge](src-tauri/src/codex/mod.rs) manages local sessions and image inputs in the desktop process.
+- The [AI dock](src/ui/CodexDock.tsx), [Style window](src/ui/StyleWindow.tsx), and [proposal executor](src/editor/proposal.ts) handle canvas context and previews. The [Codex bridge](src-tauri/src/codex/mod.rs) manages local sessions and image inputs in the desktop process.
 
 ## Sample asset
 

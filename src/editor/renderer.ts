@@ -1,18 +1,21 @@
-import { adjustmentFragment } from './adjustment-shader';
-import { detailRadius } from './adjustments';
+import { adjustmentFragment, gaussianFragment, maxGaussianTaps } from './adjustment-shader';
+import { adjustmentRadius, gaussianSigma } from './adjustments';
 import { blendCode } from './blend';
 import { type ColorProof } from './color';
 import { type Cube } from './cube';
 import { curveResolution, curveTable, type Curves } from './curves';
 import { layerMask, type AdjustmentLayer, type ClipTarget, type Layer, type PaintDocument, type RasterLayer, type TextLayer } from './document';
 import { effectCodes, loadEffectUniforms } from './effect-uniforms';
-import { bounds, clamp, corners, intersection, pixelRect, placementScale, toLocal, toWorld, union, type Point, type Rect } from './geometry';
+import { maxFillStops, type LayerFill } from './fill';
+import { bounds, clamp, clipPolygon, corners, hasWarp, intersection, meshVertices, outline, pixelRect, placedBounds, placementPlane,
+  placementQuad, placementScale, placementScaleY, planeLocalBounds, projectionWeight, puppetDamage, rectInUnits, toLocal, toWorld, union,
+  type Point, type Rect, type WarpPlane } from './geometry';
 import { findLayer, listLayers } from './layers';
 import { clipMask, featheredMaskPixels, hasMask16, prepareMaskPages, rasterMask, rasterMask16, type Mask } from './mask';
 import { context2D, encodeCanvas, makeCanvas, previewP3Tile, type RasterSurface, type RasterTile } from './raster';
 import { layerCompositeFragment, rasterFragment, rasterVertex, screenFragment, screenVertex } from './shaders';
 import { textBounds, textImage, textPoint } from './text';
-import { P3_16, U16_MAX, type RGB16 } from './wide-color';
+import { P3_16, srgbToP3, U16_MAX, type RGB16 } from './wide-color';
 
 interface Target { texture: WebGLTexture; framebuffer: WebGLFramebuffer }
 interface Pass { active: Target; spare?: Target }
@@ -96,6 +99,34 @@ function sameLayers(previous: Layer[], current: Layer[]) {
   return previous.length === current.length && previous.every((layer, i) => layer === current[i]);
 }
 
+function transformedBounds(previous: readonly Layer[], current: readonly Layer[]): Rect | undefined | false {
+  if (previous.length !== current.length) return false;
+  let damage: Rect | undefined;
+  for (const [i, layer] of current.entries()) {
+    const prior = previous[i];
+    if (prior === layer) continue;
+    if (prior.id !== layer.id || prior.mask !== layer.mask || prior.opacity !== layer.opacity || prior.blendMode !== layer.blendMode
+      || prior.visible !== layer.visible) return false;
+    let area: Rect | undefined;
+    if (prior.kind === 'group' && layer.kind === 'group' && prior.isolation === layer.isolation && prior.clipped === layer.clipped) {
+      const nested = transformedBounds(prior.children, layer.children);
+      if (nested === false) return false;
+      area = nested;
+    } else if (prior.kind === 'raster' && layer.kind === 'raster' && prior.surface === layer.surface && prior.placement !== layer.placement) {
+      const clips = layer.clipped ?? [], before = prior.clipped ?? [];
+      if (clips.length !== before.length || clips.some((clip, i) => clip.id !== before[i].id || clip.effect !== before[i].effect
+        || clip.opacity !== before[i].opacity || clip.visible !== before[i].visible || clip.blendMode !== before[i].blendMode)) return false;
+      const { surface } = layer;
+      if (!drawn(layer) || (!surface.hasSource && !surface.edits.size)) continue;
+      const local = surface.hasSource ? surface.bounds : bounds([...surface.edits.values()].flatMap(tile => corners(tile.rect)));
+      const pinDamage = puppetDamage(prior.placement, layer.placement, surface, local);
+      area = pinDamage === undefined ? union(placedBounds(local, prior.placement, surface), placedBounds(local, layer.placement, surface)) : pinDamage ?? undefined;
+    } else return false;
+    if (area) damage = damage ? union(damage, area) : area;
+  }
+  return damage;
+}
+
 function unchangedArtwork(state: ArtworkState, doc: PaintDocument) {
   return sameLayers(state.layers, doc.layers) && state.rasters.every(({ layer, generation }) => layer.surface.generation === generation);
 }
@@ -112,12 +143,12 @@ function drawn(layer: Layer) {
   return layer.visible && layer.opacity > 0;
 }
 
-function stackHalo(layers: readonly Layer[]): number {
+export function stackHalo(layers: readonly Layer[]): number {
   let radius = 0;
   for (const layer of layers) {
     if (!drawn(layer)) continue;
     if (layer.kind === 'adjustment') {
-      radius += detailRadius(layer.effect);
+      radius += adjustmentRadius(layer.effect);
       continue;
     }
     const clips = layer.clipped ? stackHalo(layer.clipped) : 0;
@@ -169,9 +200,16 @@ export class CanvasRenderer {
   private rasterOpacity: WebGLUniformLocation | null;
   private rasterBlend: WebGLUniformLocation | null;
   private rasterConversion: WebGLUniformLocation | null;
+  private readonly fillUniforms: Record<'mode' | 'count' | 'size' | 'line' | 'colors' | 'stops', WebGLUniformLocation | null>;
+  private readonly fillColors = new Float32Array(maxFillStops * 4);
+  private readonly fillStops = new Float32Array(maxFillStops);
   private adjustmentLuma: WebGLUniformLocation | null;
   private adjustmentProgram: WebGLProgram;
-  private adjustmentLocations: Record<'view' | 'region' | 'p' | 'opacity' | 'feather' | 'masked' | 'effect' | 'blend', WebGLUniformLocation | null>;
+  private adjustmentLocations: Record<'view' | 'region' | 'p' | 'opacity' | 'feather' | 'masked' | 'effect' | 'blend'
+    | 'blurStep' | 'blurTaps' | 'blurWeights', WebGLUniformLocation | null>;
+  private gaussianProgram?: WebGLProgram;
+  private gaussianLocations?: Record<'stride' | 'taps' | 'weights', WebGLUniformLocation | null>;
+  private gaussianWeights = new Float32Array(maxGaussianTaps + 1);
   private effectParameters = new Float32Array(40);
   private outputProgram: WebGLProgram;
   private outputRegion: WebGLUniformLocation | null;
@@ -189,7 +227,9 @@ export class CanvasRenderer {
   private geometry: WebGLBuffer;
   private rasterArray: WebGLVertexArrayObject;
   private screenArray: WebGLVertexArrayObject;
-  private positions = new Float32Array(16);
+  private positions = new Float32Array(20);
+  private geometryBytes = this.positions.byteLength;
+  private meshes = new WeakMap<WarpPlane, Map<string, Float32Array<ArrayBuffer>>>();
   private textures = new Map<TextureSource, CachedTexture>();
   private masks = new Map<Mask, Coverage>();
   private maskUniforms = new Map<WebGLProgram, MaskUniforms>();
@@ -217,6 +257,10 @@ export class CanvasRenderer {
   readonly supportsWide: boolean;
   readonly maxTextureSize: number;
 
+  get hasRetainedViewport() {
+    return Boolean(this.exactViewport && this.composed && !this.cameraPreviewActive && !this.gl.isContextLost());
+  }
+
   constructor(readonly canvas: HTMLCanvasElement, private inactiveTextureBudget = 0) {
     const gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false });
     if (!gl) throw new Error('当前窗口无法启用 WebGL2。');
@@ -233,6 +277,9 @@ export class CanvasRenderer {
     this.rasterOpacity = gl.getUniformLocation(this.rasterProgram, 'opacity');
     this.rasterBlend = gl.getUniformLocation(this.rasterProgram, 'layerBlend');
     this.rasterConversion = gl.getUniformLocation(this.rasterProgram, 'sourceConversion');
+    const fillLocation = (name: string) => gl.getUniformLocation(this.rasterProgram, name);
+    this.fillUniforms = { mode: fillLocation('fillMode'), count: fillLocation('fillStopCount'), size: fillLocation('fillSize'),
+      line: fillLocation('fillLine'), colors: fillLocation('fillColors[0]'), stops: fillLocation('fillStops[0]') };
     this.adjustmentProgram = program(gl, screenVertex, adjustmentFragment);
     this.adjustmentLuma = gl.getUniformLocation(this.adjustmentProgram, 'workingLuma');
     this.outputProgram = program(gl, screenVertex, screenFragment);
@@ -257,11 +304,13 @@ export class CanvasRenderer {
     this.adjustmentLocations = {
       view: location('view'), region: location('region'), p: location('p[0]'), opacity: location('opacity'),
       feather: location('feather'), masked: location('masked'), effect: location('effect'), blend: location('layerBlend'),
+      blurStep: location('blurStep'), blurTaps: location('blurTaps'), blurWeights: location('blurWeights[0]'),
     };
     gl.useProgram(this.adjustmentProgram);
     gl.uniform1i(location('curves'), 1);
     gl.uniform1i(location('lookup'), 2);
     gl.uniform1i(location('coverage'), 3);
+    gl.uniform1i(location('blurred'), 4);
     gl.useProgram(this.rasterProgram);
     gl.uniform1i(gl.getUniformLocation(this.rasterProgram, 'coverage'), 3);
     gl.uniform1i(gl.getUniformLocation(this.rasterProgram, 'backdrop'), 4);
@@ -280,9 +329,11 @@ export class CanvasRenderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, this.geometry);
     gl.bufferData(gl.ARRAY_BUFFER, this.positions.byteLength, gl.DYNAMIC_DRAW);
     gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 20, 0);
     gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 8);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 20, 16);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   }
@@ -436,15 +487,60 @@ export class CanvasRenderer {
     this.textures.set(source, { texture, revision, drawn: this.serial, bytes });
   }
 
-  private quad(rect: Rect, uv: Rect, transform: (point: Point) => Point) {
+  private quad(rect: Rect, uv: Rect, transform: (point: Point) => Point, weight?: (point: Point) => number) {
     const gl = this.gl;
     const tex = corners(uv);
     corners(rect).forEach((point, index) => {
       const world = transform(point);
-      this.positions.set([world.x, world.y, tex[index].x, tex[index].y], index * 4);
+      this.positions.set([world.x, world.y, tex[index].x, tex[index].y, weight?.(point) ?? 1], index * 5);
     });
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.positions);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  private drawMesh(plane: WarpPlane, area: Rect, uv: Rect, reusable: boolean) {
+    const gl = this.gl;
+    let data: Float32Array<ArrayBuffer>;
+    if (reusable) {
+      let cached = this.meshes.get(plane);
+      if (!cached) { cached = new Map(); this.meshes.set(plane, cached); }
+      const key = [area.x, area.y, area.width, area.height, uv.x, uv.y, uv.width, uv.height].join('/');
+      data = cached.get(key) ?? meshVertices(plane, area, uv);
+      if (cached.size < 512) cached.set(key, data);
+    } else data = meshVertices(plane, area, uv);
+    if (!data.length) return;
+    if (this.geometryBytes < data.byteLength) {
+      this.geometryBytes = data.byteLength;
+      gl.bufferData(gl.ARRAY_BUFFER, this.geometryBytes, gl.DYNAMIC_DRAW);
+    }
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
+    gl.drawArrays(gl.TRIANGLES, 0, data.length / 5);
+  }
+
+  renderMeshPreview(source: RasterTile, plane: WarpPlane, area: Rect, view: Rect, width: number, height: number) {
+    const gl = this.gl;
+    if (this.canvas.width !== width) this.canvas.width = width;
+    if (this.canvas.height !== height) this.canvas.height = height;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, width, height);
+    this.setScissor();
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    const scene = { view, clipped: view, scissor: { x: 0, y: 0, width, height } };
+    this.beginPixels(scene, 1, 0, null, null);
+    this.serial++;
+    this.sourceTexture(source);
+    this.drawMesh(plane, area, { x: 0, y: 0, width: 1, height: 1 }, false);
+    this.evictInactiveResources();
+  }
+
+  prepareMeshPreview(source: RasterTile) {
+    const gl = this.gl;
+    gl.useProgram(this.rasterProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    this.serial++;
+    this.sourceTexture(source);
+    this.evictInactiveResources();
   }
 
   private beginPixels({ view, region }: Scene, opacity: number, blend: number, mask: Mask | null, backdrop: WebGLTexture | null) {
@@ -465,30 +561,74 @@ export class CanvasRenderer {
 
   private drawRaster(layer: RasterLayer, { clipped, fullClip }: Scene, begin: (mask: Mask | null) => void) {
     const { surface, placement } = layer;
-    const local = bounds(corners(clipped).map(point => toLocal(point, placement, surface)));
-    if (!intersection(local, surface.bounds)) return;
+    const mesh = hasWarp(placement) && placementPlane(placement, surface);
+    const plane = !mesh && placement.perspective ? outline(placementQuad(placement, surface)) : undefined;
+    const toLayer = (view: Rect) => {
+      if (mesh) {
+        const area = planeLocalBounds(mesh, view);
+        return area && { x: area.x * surface.width, y: area.y * surface.height,
+          width: area.width * surface.width, height: area.height * surface.height };
+      }
+      const visible = plane ? clipPolygon(plane, view) : corners(view);
+      return visible.length >= 3 ? bounds(visible.map(point => toLocal(point, placement, surface))) : null;
+    };
+    const local = toLayer(clipped);
+    if (!local || !intersection(local, surface.bounds)) return;
     const original = surface.source;
     const source = original?.kind === 'srgb' ? original.image : undefined;
     const edited: RasterTile[] = [];
     if (surface.edits.size || original?.kind === 'p3') {
       // Preserve the original's quad boundaries while only drawing tiles that intersect the patch.
-      const tileArea = source && fullClip ? bounds(corners(fullClip).map(point => toLocal(point, placement, surface))) : local;
+      const tileArea = source && fullClip ? toLayer(fullClip) ?? local : local;
       for (const key of surface.keys(tileArea)) {
         const tile = surface.edits.get(key) ?? surface.sourceTile(key);
         if (tile) edited.push(tile);
       }
     }
-    if (!source && !edited.length) return;
+    if (!surface.fill && !source && !edited.length) return;
     const mask = layerMask(layer);
     if (mask && !intersection(mask, fullClip ?? clipped)) return;
     begin(mask);
     const transform = (point: Point) => toWorld(point, placement, surface);
-    if (source) this.drawUnedited(layer, source, edited, local, transform);
-    const step = previewStep(this.previewScale * placementScale(placement));
+    const weight = placement.perspective ? (point: Point) => projectionWeight(point, placement, surface) : undefined;
+    const draw = mesh ? (rect: Rect, uv: Rect) => this.drawMesh(mesh, rectInUnits(rect, surface), uv, true)
+      : (rect: Rect, uv: Rect) => this.quad(rect, uv, transform, weight);
+    if (surface.fill) {
+      this.drawFill(surface.fill, surface.bounds, draw);
+      return;
+    }
+    if (source) this.drawUnedited(layer, source, edited, local, draw);
+    const step = previewStep(this.previewScale * Math.max(placementScale(placement), placementScaleY(placement)));
     for (const tile of edited) {
       if (fullClip && !intersection(tile.rect, local)) continue;
       this.sourceTexture(tile.kind === 'p3' && step > 1 ? previewP3Tile(tile, step) : tile);
-      this.quad(tile.rect, { x: 0, y: 0, width: 1, height: 1 }, transform);
+      draw(tile.rect, { x: 0, y: 0, width: 1, height: 1 });
+    }
+  }
+
+  private drawFill(fill: LayerFill, area: Rect, draw: (rect: Rect, uv: Rect) => void) {
+    const gl = this.gl;
+    const uniforms = this.fillUniforms;
+    for (const [index, stop] of fill.stops.entries()) {
+      const color = Number.parseInt(stop.color.slice(1), 16);
+      const red = (color >> 16) / 255, green = ((color >> 8) & 255) / 255, blue = (color & 255) / 255;
+      const [r, g, b] = this.targetWide ? srgbToP3(red, green, blue) : [red, green, blue];
+      const alpha = stop.opacity;
+      this.fillStops[index] = stop.position;
+      this.fillColors.set([r * alpha, g * alpha, b * alpha, alpha], index * 4);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, this.curveTexture);
+    gl.uniform1i(this.rasterConversion, 0);
+    gl.uniform1i(uniforms.count, fill.stops.length);
+    gl.uniform2f(uniforms.size, area.width, area.height);
+    gl.uniform4f(uniforms.line, fill.start.x, fill.start.y, fill.end.x, fill.end.y);
+    gl.uniform4fv(uniforms.colors, this.fillColors);
+    gl.uniform1fv(uniforms.stops, this.fillStops);
+    gl.uniform1i(uniforms.mode, fill.mode === 'solid' ? 1 : fill.mode === 'linear' ? 2 : 3);
+    try {
+      draw(area, { x: 0, y: 0, width: 1, height: 1 });
+    } finally {
+      gl.uniform1i(uniforms.mode, 0);
     }
   }
 
@@ -503,7 +643,8 @@ export class CanvasRenderer {
   }
 
   // Edited tiles replace the source there, including pixels made transparent by erasing.
-  private drawUnedited(layer: RasterLayer, source: HTMLCanvasElement, edited: readonly RasterTile[], visible: Rect, transform: (point: Point) => Point) {
+  private drawUnedited(layer: RasterLayer, source: HTMLCanvasElement, edited: readonly RasterTile[], visible: Rect,
+    drawRegion: (rect: Rect, uv: Rect) => void) {
     const { width, height } = layer.surface;
     let sourceBound = false;
     const draw = (x: number, y: number, w: number, h: number) => {
@@ -513,7 +654,7 @@ export class CanvasRenderer {
         this.sourceTexture(source);
         sourceBound = true;
       }
-      this.quad(rect, { x: x / width, y: y / height, width: w / width, height: h / height }, transform);
+      drawRegion(rect, { x: x / width, y: y / height, width: w / width, height: h / height });
     };
     let top = 0;
     let index = 0;
@@ -746,27 +887,88 @@ export class CanvasRenderer {
     gl.activeTexture(gl.TEXTURE0);
   }
 
-  private adjust(layer: AdjustmentLayer, { view, region }: Scene, from: Target, to: Target, opacity: number) {
+  private blurForAdjustment(layer: AdjustmentLayer, scene: Scene, from: Target) {
+    const sigma = gaussianSigma(layer.effect);
+    if (!sigma) return;
+    const { view } = scene;
+    const available = scene.region ?? this.frameBounds();
+    const selected = layer.mask ? this.damagePixels(view, layer.mask, 1, 1) : available;
+    const output = selected && intersection(selected, available);
+    if (!output) return;
+
     const gl = this.gl;
-    this.drawScreen(this.adjustmentProgram, from.texture, to.framebuffer, region);
-    if (this.targetWide) gl.uniform3f(this.adjustmentLuma, .22897456, .69173852, .07928691);
-    else gl.uniform3f(this.adjustmentLuma, .2126, .7152, .0722);
-    this.bindAdjustmentResources(layer);
-    loadEffectUniforms(layer.effect, this.effectParameters);
-    const location = this.adjustmentLocations;
-    gl.uniform4f(location.view, view.x, view.y, view.width, view.height);
-    gl.uniform4fv(location.p, this.effectParameters);
-    gl.uniform1i(location.effect, effectCodes[layer.effect.type]);
-    gl.uniform1i(location.blend, blendCode(layer.blendMode));
-    gl.uniform1f(location.opacity, opacity);
-    gl.uniform1f(location.feather, layer.feather);
-    gl.uniform1i(location.masked, layer.mask ? 1 : 0);
-    this.bindMask(this.adjustmentProgram, layer.mask?.edits ? layer.mask : null, view, layer.feather, region);
-    if (layer.mask) {
-      const { x, y, width, height } = layer.mask;
-      gl.uniform4f(location.region, x, y, x + width, y + height);
+    if (!this.gaussianProgram || !this.gaussianLocations) {
+      const shader = program(gl, screenVertex, gaussianFragment);
+      this.gaussianProgram = shader;
+      this.gaussianLocations = { stride: gl.getUniformLocation(shader, 'stride'), taps: gl.getUniformLocation(shader, 'taps'),
+        weights: gl.getUniformLocation(shader, 'weights[0]') };
     }
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const shader = this.gaussianProgram;
+    const { stride, taps, weights } = this.gaussianLocations;
+    const extent = 3 * sigma;
+    const sx = this.targetWidth / view.width;
+    const sy = this.targetHeight / view.height;
+    const samples = clamp(Math.ceil(extent * Math.max(sx, sy)), 1, maxGaussianTaps);
+    const step = extent / samples;
+    const kernel = this.gaussianWeights;
+    let total = 1;
+    kernel[0] = 1;
+    for (let i = 1; i <= samples; i++) {
+      kernel[i] = Math.exp(-.5 * (i * step / sigma) ** 2);
+      total += 2 * kernel[i];
+    }
+    for (let i = 0; i <= samples; i++) kernel[i] /= total;
+
+    const horizontalRegion = intersection(pad(output, 0, Math.ceil(extent * sy) + 1), available)!;
+    const horizontal = this.takeTarget();
+    try {
+      this.drawScreen(shader, from.texture, horizontal.framebuffer, horizontalRegion);
+      gl.uniform1i(taps, samples);
+      gl.uniform1fv(weights, kernel);
+      gl.uniform2f(stride, step / view.width, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      // Finish the vertical pass in the adjustment shader only where its mask has coverage.
+      return { horizontal, samples, step: step / view.height };
+    } catch (error) {
+      this.scratch.push(horizontal);
+      throw error;
+    }
+  }
+
+  private adjust(layer: AdjustmentLayer, scene: Scene, from: Target, to: Target, opacity: number) {
+    const { view, region } = scene;
+    const blurred = this.blurForAdjustment(layer, scene, from);
+    const gl = this.gl;
+    try {
+      this.drawScreen(this.adjustmentProgram, from.texture, to.framebuffer, region);
+      gl.activeTexture(gl.TEXTURE4);
+      gl.bindTexture(gl.TEXTURE_2D, blurred?.horizontal.texture ?? from.texture);
+      if (this.targetWide) gl.uniform3f(this.adjustmentLuma, .22897456, .69173852, .07928691);
+      else gl.uniform3f(this.adjustmentLuma, .2126, .7152, .0722);
+      this.bindAdjustmentResources(layer);
+      loadEffectUniforms(layer.effect, this.effectParameters);
+      const location = this.adjustmentLocations;
+      gl.uniform4f(location.view, view.x, view.y, view.width, view.height);
+      gl.uniform4fv(location.p, this.effectParameters);
+      gl.uniform1i(location.effect, effectCodes[layer.effect.type]);
+      gl.uniform1i(location.blend, blendCode(layer.blendMode));
+      gl.uniform1i(location.blurTaps, blurred?.samples ?? 0);
+      if (blurred) {
+        gl.uniform1f(location.blurStep, blurred.step);
+        gl.uniform1fv(location.blurWeights, this.gaussianWeights);
+      }
+      gl.uniform1f(location.opacity, opacity);
+      gl.uniform1f(location.feather, layer.feather);
+      gl.uniform1i(location.masked, layer.mask ? 1 : 0);
+      this.bindMask(this.adjustmentProgram, layer.mask?.edits ? layer.mask : null, view, layer.feather, region);
+      if (layer.mask) {
+        const { x, y, width, height } = layer.mask;
+        gl.uniform4f(location.region, x, y, x + width, y + height);
+      }
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    } finally {
+      if (blurred) this.scratch.push(blurred.horizontal);
+    }
   }
 
   private takeTarget() {
@@ -790,7 +992,7 @@ export class CanvasRenderer {
   }
 
   private pixelsInto(layer: RasterLayer | TextLayer, pass: Pass, scene: Scene, opacity: number, blend: number) {
-    if (layer.kind === 'raster' ? !layer.surface.source && !layer.surface.edits.size : !layer.style.content) return;
+    if (layer.kind === 'raster' ? !layer.surface.hasSource && !layer.surface.edits.size : !layer.style.content) return;
     const gl = this.gl;
     const active = pass.active;
     let to = active;
@@ -962,8 +1164,11 @@ export class CanvasRenderer {
     for (const { layer, generation } of frame.rasters) {
       const local = layer.surface.changedAreaSince(generation);
       if (!local) continue;
-      const filtering = layer.surface.wide ? 2 * previewStep(this.previewScale * placementScale(layer.placement)) : 2;
-      const world = bounds(corners(pad(local, filtering, filtering)).map(point => toWorld(point, layer.placement, layer.surface)));
+      const scale = Math.max(placementScale(layer.placement), placementScaleY(layer.placement));
+      const filtering = layer.surface.wide ? 2 * previewStep(this.previewScale * scale) : 2;
+      const padded = pad(local, filtering, filtering);
+      const region = layer.placement.perspective || hasWarp(layer.placement) ? intersection(padded, layer.surface.bounds) ?? local : padded;
+      const world = placedBounds(region, layer.placement, layer.surface);
       damage = damage ? union(damage, world) : world;
     }
     return damage;
@@ -1029,14 +1234,20 @@ export class CanvasRenderer {
     const interactive = activeLayer !== undefined;
     const key = this.sceneKey(scene);
     const frame = this.composed;
-    if (interactive && frame?.key === key && sameLayers(frame.layers, layers)) {
-      const damage = this.damageSince(frame);
-      if (!damage) return frame.target;
-      // Keep the current viewport's textures warm between patches. A full pass collects
-      // obsolete versions if copy-on-write and edits have added enough new textures.
-      if (this.regionalTextureBytes <= maxRegionalTextureBytes && this.refreshRegion(layers, frame, scene, damage, halo)) {
-        for (const raster of frame.rasters) raster.generation = raster.layer.surface.generation;
-        return frame.target;
+    if (interactive && frame?.key === key) {
+      const same = sameLayers(frame.layers, layers);
+      const moved = same ? undefined : transformedBounds(frame.layers, layers);
+      if (moved !== false) {
+        const painted = this.damageSince(frame);
+        const damage = painted && moved ? union(painted, moved) : painted ?? moved;
+        // Keep current textures warm between local edits and placement changes.
+        if (!damage || (this.regionalTextureBytes <= maxRegionalTextureBytes && this.refreshRegion(layers, frame, scene, damage, halo))) {
+          if (!same) {
+            frame.layers = layers.slice();
+            frame.rasters = listLayers(layers).flatMap(layer => layer.kind === 'raster' ? [{ layer, generation: layer.surface.generation }] : []);
+          } else for (const raster of frame.rasters) raster.generation = raster.layer.surface.generation;
+          return frame.target;
+        }
       }
     }
 
@@ -1149,7 +1360,7 @@ export class CanvasRenderer {
     return { halo, sx, sy, padX, padY, targetWidth, targetHeight, scene };
   }
 
-  private startProgressive(doc: PaintDocument, view: Rect, width: number, height: number) {
+  private startProgressive(doc: PaintDocument, view: Rect, width: number, height: number, damage?: Rect) {
     const previous = this.progressive ?? this.composed;
     const previousBounds = this.progressive?.documentFrame ?? this.exactViewport?.documentFrame;
     if (!previous || !previousBounds || !sameRect(previousBounds, doc.frame)) return;
@@ -1157,7 +1368,7 @@ export class CanvasRenderer {
     const scene = layout.scene;
     if (!scene) return;
     const stack = listLayers(doc.layers);
-    const visible = stack.filter(layer => drawn(layer) && (layer.kind !== 'raster' || layer.surface.source || layer.surface.edits.size));
+    const visible = stack.filter(layer => drawn(layer) && (layer.kind !== 'raster' || layer.surface.hasSource || layer.surface.edits.size));
     if (visible.length < 12 || width * height < 4 * viewportTileEdge ** 2) return;
 
     this.setPreviewScale(Math.min(layout.sx, layout.sy), true);
@@ -1196,10 +1407,12 @@ export class CanvasRenderer {
     const screenReads = stack.filter(layer => drawn(layer) && layer.kind !== 'raster' && layer.kind !== 'text').length;
     const rasters = sameLayers(previous.layers, doc.layers) ? previous.rasters.map(raster => ({ ...raster }))
       : stack.flatMap(layer => layer.kind === 'raster' ? [{ layer, generation: layer.surface.generation }] : []);
+    const marginX = Math.ceil(layout.halo * layout.sx) + screenReads;
+    const marginY = Math.ceil(layout.halo * layout.sy) + screenReads;
+    const update = damage && this.damagePixels(scene.view, damage, marginX, marginY);
     const frame: ProgressiveFrame = { target, view: scene.view, cameraView: view, documentFrame: { ...doc.frame }, scene,
       key: this.sceneKey(scene), layers: doc.layers.slice(), rasters, screenReads, padX: layout.padX, padY: layout.padY,
-      marginX: Math.ceil(layout.halo * layout.sx) + screenReads, marginY: Math.ceil(layout.halo * layout.sy) + screenReads,
-      tiles, pending: new Set(tiles) };
+      marginX, marginY, tiles, pending: new Set(update ? tiles.filter(tile => intersection(tile, update)) : tiles) };
     this.progressive = frame;
     return frame;
   }
@@ -1244,11 +1457,24 @@ export class CanvasRenderer {
   renderProgressive(doc: PaintDocument, view: Rect, width: number, height: number, proof?: ColorProof, priority?: Point): boolean | null {
     if (this.documentId !== doc.id || this.targetWide !== (doc.workingSpace === P3_16)) return null;
     const sameSize = width === this.canvas.width && height === this.canvas.height;
-    if (!this.progressive && sameSize && this.exactViewport && sameRect(view, this.exactViewport.view)) return null;
+    let placementChange: Rect | undefined;
+    if (!this.progressive && sameSize && this.composed && this.exactViewport && sameRect(view, this.exactViewport.view)) {
+      const moved = transformedBounds(this.composed.layers, doc.layers);
+      if (!moved) return null;
+      const layout = this.viewportLayout(doc, view, width, height);
+      if (!layout.scene || this.composed.key !== this.sceneKey(layout.scene)) return null;
+      const paint = this.damageSince(this.composed);
+      placementChange = paint ? union(paint, moved) : moved;
+      const mx = Math.ceil(layout.halo * layout.sx) + this.composed.screenReads;
+      const my = Math.ceil(layout.halo * layout.sy) + this.composed.screenReads;
+      const update = this.damagePixels(layout.scene.view, placementChange, mx, my);
+      const work = update && intersection(pad(update, mx, my), this.frameBounds());
+      if (!work || work.width * work.height <= this.targetWidth * this.targetHeight / 3) return null;
+    }
     let frame = this.progressive;
     const starting = !frame || !sameSize || !sameRect(view, frame.cameraView) || !sameRect(doc.frame, frame.documentFrame)
       || !sameLayers(frame.layers, doc.layers);
-    if (starting) frame = this.startProgressive(doc, view, width, height);
+    if (starting) frame = this.startProgressive(doc, view, width, height, placementChange);
     if (!frame) return null;
     this.cameraPreviewActive = false;
     const gl = this.gl;
@@ -1539,6 +1765,7 @@ export class CanvasRenderer {
     gl.deleteVertexArray(this.screenArray);
     gl.deleteProgram(this.rasterProgram);
     gl.deleteProgram(this.adjustmentProgram);
+    if (this.gaussianProgram) gl.deleteProgram(this.gaussianProgram);
     gl.deleteProgram(this.outputProgram);
     gl.deleteProgram(this.compositeProgram);
   }

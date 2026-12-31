@@ -16,7 +16,7 @@ use std::{
 };
 use tauri::{
     ipc::{InvokeBody, Request},
-    AppHandle,
+    AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
@@ -131,9 +131,35 @@ fn file_destination(app: &AppHandle, name: String) -> Result<Option<PathBuf>, St
         .transpose()
 }
 
+#[tauri::command]
+async fn open_style_window(app: AppHandle) -> Result<(), String> {
+    let window = match app.get_webview_window("styles") {
+        Some(window) => window,
+        None => WebviewWindowBuilder::new(&app, "styles", WebviewUrl::App("index.html".into()))
+            .title("画风 · Paint")
+            .inner_size(1060.0, 730.0)
+            .min_inner_size(700.0, 510.0)
+            .disable_drag_drop_handler()
+            .center()
+            .build()
+            .map_err(|error| error.to_string())?,
+    };
+    window
+        .show()
+        .and_then(|_| window.set_focus())
+        .map_err(|error| error.to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, WindowEvent::Destroyed) {
+                if let Some(styles) = window.app_handle().get_webview_window("styles") {
+                    let _ = styles.close();
+                }
+            }
+        })
         .manage(codex::CodexSessions::default())
         .manage(local_repair::RepairJobs::default())
         .manage(subject_selection::SubjectJobs::default())
@@ -173,10 +199,15 @@ fn main() {
             recovery::commit_recovery_update,
             recovery::cancel_recovery_update,
             recovery::clear_recovery,
+            open_style_window,
+            codex::runtime::codex_runtime,
+            codex::runtime::choose_codex_executable,
+            codex::runtime::reset_codex_executable,
             codex::codex_models,
             codex::codex_chat,
             codex::sketch::codex_generate_sketch,
             codex::sketch::codex_generate_style,
+            codex::sketch::codex_generate_asset,
             codex::codex_cancel,
             codex::codex_forget,
             local_repair::local_repair_status,

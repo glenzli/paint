@@ -1,17 +1,19 @@
 import { blendColorGlsl } from './blend';
+import { maxFillStops } from './fill';
 import { workingRgbGlsl } from './wide-color';
 
 export const rasterVertex = [
   '#version 300 es',
   'layout(location=0) in vec2 position;',
   'layout(location=1) in vec2 sampleAt;',
+  'layout(location=2) in float weight;',
   'uniform vec4 view;',
   'out vec2 uv;',
-  'out vec2 maskPosition;',
+  'out vec3 maskPosition;',
   'void main() {',
   '  vec2 p = (position - view.xy) / view.zw;',
-  '  maskPosition = p;',
-  '  gl_Position = vec4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0, 1);',
+  '  maskPosition = vec3(p, 1.0) * weight;',
+  '  gl_Position = vec4((p.x * 2.0 - 1.0) * weight, (1.0 - p.y * 2.0) * weight, 0, weight);',
   '  uv = sampleAt;',
   '}',
 ].join('\n');
@@ -34,21 +36,44 @@ export const rasterFragment = [
   'precision highp float;',
   'precision highp sampler2D;',
   'in vec2 uv;',
-  'in vec2 maskPosition;',
+  'in vec3 maskPosition;',
   'out vec4 pixel;',
   'uniform sampler2D image;',
   'uniform sampler2D backdrop;',
   'uniform float opacity;',
   'uniform int sourceConversion;',
+  'uniform int fillMode;',
+  'uniform int fillStopCount;',
+  'uniform vec2 fillSize;',
+  'uniform vec4 fillLine;',
+  `uniform vec4 fillColors[${maxFillStops}];`,
+  `uniform float fillStops[${maxFillStops}];`,
   maskSampling,
   blendColorGlsl,
   workingRgbGlsl,
-  `void main() {
-    vec4 source = texture(image, uv);
+  `vec4 fillColor() {
+    if (fillMode == 1) return fillColors[0];
+    vec2 delta = (uv - fillLine.xy) * fillSize;
+    vec2 direction = (fillLine.zw - fillLine.xy) * fillSize;
+    float distanceSquared = max(dot(direction, direction), 1e-6);
+    float position = fillMode == 3 ? sqrt(dot(delta, delta) / distanceSquared) : dot(delta, direction) / distanceSquared;
+    position = clamp(position, 0.0, 1.0);
+    for (int index = 1; index < ${maxFillStops}; index++) {
+      if (index >= fillStopCount) break;
+      float end = fillStops[index];
+      if (position <= end) {
+        float start = fillStops[index - 1];
+        return mix(fillColors[index - 1], fillColors[index], (position - start) / max(end - start, 1e-6));
+      }
+    }
+    return fillColors[fillStopCount - 1];
+  }
+  void main() {
+    vec4 source = fillMode == 0 ? texture(image, uv) : fillColor();
     if (sourceConversion != 0 && source.a > 0.0) {
       source.rgb = convertWorkingRgb(clamp(source.rgb / source.a, 0.0, 1.0), sourceConversion > 0) * source.a;
     }
-    source *= opacity * (useCoverage ? maskAt(maskPosition) : 1.0);
+    source *= opacity * (useCoverage ? maskAt(maskPosition.xy / maskPosition.z) : 1.0);
     if (layerBlend == 0) { pixel = source; return; }
     vec4 base = texelFetch(backdrop, ivec2(gl_FragCoord.xy), 0);
     if (source.a == 0.0) { pixel = base; return; }

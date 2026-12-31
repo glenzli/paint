@@ -1,4 +1,3 @@
-import { Palette } from 'lucide-react';
 import { estimateInk, labD50, rgbFromHex, type ColorProof, type PrintSetup } from '../editor/color';
 import { type RGB16 } from '../editor/wide-color';
 import { Action } from './Controls';
@@ -22,8 +21,10 @@ interface Props {
 }
 
 export function ColorPanel({ color, p3Color, setup, proof, showing, wide, desktop, disabled, busy, chooseProfile, openWide, promote, configure, toggle }: Props) {
-  return <PanelPopover label="色彩与印刷打样" className="button color-trigger" width={300} disabled={disabled}
-    trigger={<><Palette size={15} />{showing ? 'CMYK 打样' : '色彩'}</>}>
+  const swatch = wide && p3Color ? `color(display-p3 ${p3Color.map(value => value / 65535).join(' ')})` : color;
+  return <PanelPopover label="色彩与印刷打样" title={showing ? '正在软打样' : '色彩与印刷打样'}
+    className={showing ? 'button color-trigger proof-active' : 'icon-button color-trigger'} width={300} disabled={disabled}
+    trigger={<><span className="toolbar-swatch" aria-hidden="true" style={{ background: swatch }} />{showing && 'CMYK 打样'}</>}>
     {() => <ColorControls color={color} p3Color={p3Color} setup={setup} proof={proof} showing={showing} wide={wide} desktop={desktop} busy={busy}
       chooseProfile={chooseProfile} openWide={openWide} promote={promote} configure={configure} toggle={toggle} />}
   </PanelPopover>;
